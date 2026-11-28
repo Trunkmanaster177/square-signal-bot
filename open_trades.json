@@ -1552,6 +1552,28 @@
   "score": 4
  },
  {
+  "sym": "OPUSDT",
+  "side": "SHORT",
+  "zone": [
+   0.0693,
+   0.06968149159255377
+  ],
+  "tps": [
+   0.06834627101861557,
+   0.06758328783350802,
+   0.0664388130558467
+  ],
+  "sl": 0.07071151889244896,
+  "ts": 1795905996.9163961,
+  "entered": false,
+  "entry_ts": null,
+  "hits": [],
+  "closed": false,
+  "outcome": null,
+  "dry": false,
+  "score": 4
+ },
+ {
   "sym": "UUSDT",
   "side": "LONG",
   "zone": [
