@@ -1574,6 +1574,28 @@
   "score": 4
  },
  {
+  "sym": "ONDOUSDT",
+  "side": "SHORT",
+  "zone": [
+   0.2781,
+   0.2801987705247173
+  ],
+  "tps": [
+   0.2728530736882068,
+   0.2686555326387723,
+   0.26235922106462045
+  ],
+  "sl": 0.28586545094145394,
+  "ts": 1795932448.5199916,
+  "entered": false,
+  "entry_ts": null,
+  "hits": [],
+  "closed": false,
+  "outcome": null,
+  "dry": false,
+  "score": 4
+ },
+ {
   "sym": "UUSDT",
   "side": "LONG",
   "zone": [
