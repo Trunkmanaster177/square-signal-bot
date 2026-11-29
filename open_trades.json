@@ -1618,6 +1618,28 @@
   "score": 5
  },
  {
+  "sym": "PARTIUSDT",
+  "side": "LONG",
+  "zone": [
+   0.0403,
+   0.03931934369853462
+  ],
+  "tps": [
+   0.04275164075366347,
+   0.04471295335659425,
+   0.04765492226099041
+  ],
+  "sl": 0.036671571684578075,
+  "ts": 1795948278.7649167,
+  "entered": false,
+  "entry_ts": null,
+  "hits": [],
+  "closed": false,
+  "outcome": null,
+  "dry": false,
+  "score": 4
+ },
+ {
   "sym": "UUSDT",
   "side": "LONG",
   "zone": [
