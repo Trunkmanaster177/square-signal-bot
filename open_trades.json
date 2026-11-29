@@ -1640,6 +1640,28 @@
   "score": 4
  },
  {
+  "sym": "KORUBUSDT",
+  "side": "LONG",
+  "zone": [
+   6.55,
+   6.498875589438469
+  ],
+  "tps": [
+   6.677811026403827,
+   6.780059847526888,
+   6.933433079211481
+  ],
+  "sl": 6.360839680922336,
+  "ts": 1795991998.0141203,
+  "entered": false,
+  "entry_ts": null,
+  "hits": [],
+  "closed": false,
+  "outcome": null,
+  "dry": false,
+  "score": 4
+ },
+ {
   "sym": "UUSDT",
   "side": "LONG",
   "zone": [
