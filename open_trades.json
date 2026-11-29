@@ -1596,6 +1596,28 @@
   "score": 4
  },
  {
+  "sym": "NIGHTUSDT",
+  "side": "LONG",
+  "zone": [
+   0.05816,
+   0.05746466958173948
+  ],
+  "tps": [
+   0.059898326045651304,
+   0.061288986882172346,
+   0.0633749781369539
+  ],
+  "sl": 0.05558727745243607,
+  "ts": 1795941796.5379415,
+  "entered": false,
+  "entry_ts": null,
+  "hits": [],
+  "closed": false,
+  "outcome": null,
+  "dry": false,
+  "score": 5
+ },
+ {
   "sym": "UUSDT",
   "side": "LONG",
   "zone": [
