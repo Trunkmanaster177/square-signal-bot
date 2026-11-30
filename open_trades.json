@@ -1750,6 +1750,28 @@
   "score": 4
  },
  {
+  "sym": "ANTBUSDT",
+  "side": "LONG",
+  "zone": [
+   105.18,
+   104.04443802893294
+  ],
+  "tps": [
+   108.01890492766768,
+   110.2900288698018,
+   113.696714783003
+  ],
+  "sl": 100.97842070705187,
+  "ts": 1796078233.9709558,
+  "entered": false,
+  "entry_ts": null,
+  "hits": [],
+  "closed": false,
+  "outcome": null,
+  "dry": false,
+  "score": 4
+ },
+ {
   "sym": "UUSDT",
   "side": "LONG",
   "zone": [
