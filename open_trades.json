@@ -1706,6 +1706,28 @@
   "score": 5
  },
  {
+  "sym": "REUSDT",
+  "side": "LONG",
+  "zone": [
+   0.2317,
+   0.22332969086053703
+  ],
+  "tps": [
+   0.2526257728486574,
+   0.2693663911275833,
+   0.29447731854597226
+  ],
+  "sl": 0.20072985618398703,
+  "ts": 1796047952.7132754,
+  "entered": false,
+  "entry_ts": null,
+  "hits": [],
+  "closed": false,
+  "outcome": null,
+  "dry": false,
+  "score": 4
+ },
+ {
   "sym": "UUSDT",
   "side": "LONG",
   "zone": [
