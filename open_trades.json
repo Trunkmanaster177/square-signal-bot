@@ -1684,6 +1684,28 @@
   "score": 4
  },
  {
+  "sym": "EULUSDT",
+  "side": "LONG",
+  "zone": [
+   1.32,
+   1.277101363865562
+  ],
+  "tps": [
+   1.4272465903360954,
+   1.5130438626049714,
+   1.6417397710082857
+  ],
+  "sl": 1.1612750463025792,
+  "ts": 1796032192.154168,
+  "entered": false,
+  "entry_ts": null,
+  "hits": [],
+  "closed": false,
+  "outcome": null,
+  "dry": false,
+  "score": 5
+ },
+ {
   "sym": "UUSDT",
   "side": "LONG",
   "zone": [
