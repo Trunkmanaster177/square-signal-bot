@@ -1728,6 +1728,28 @@
   "score": 4
  },
  {
+  "sym": "NBISBUSDT",
+  "side": "LONG",
+  "zone": [
+   95.49,
+   94.48418400504546
+  ],
+  "tps": [
+   98.00453998738631,
+   100.01617197729537,
+   103.03361996215895
+  ],
+  "sl": 91.76848081866824,
+  "ts": 1796072200.9561841,
+  "entered": false,
+  "entry_ts": null,
+  "hits": [],
+  "closed": false,
+  "outcome": null,
+  "dry": false,
+  "score": 4
+ },
+ {
   "sym": "UUSDT",
   "side": "LONG",
   "zone": [
