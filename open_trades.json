@@ -1772,6 +1772,28 @@
   "score": 4
  },
  {
+  "sym": "VANAUSDT",
+  "side": "LONG",
+  "zone": [
+   0.85,
+   0.8176638152477872
+  ],
+  "tps": [
+   0.930840461880532,
+   0.9955128313849577,
+   1.092521385641596
+  ],
+  "sl": 0.7303561164168125,
+  "ts": 1796189563.7136276,
+  "entered": false,
+  "entry_ts": null,
+  "hits": [],
+  "closed": false,
+  "outcome": null,
+  "dry": false,
+  "score": 5
+ },
+ {
   "sym": "UUSDT",
   "side": "LONG",
   "zone": [
