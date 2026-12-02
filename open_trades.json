@@ -1794,6 +1794,28 @@
   "score": 5
  },
  {
+  "sym": "MEMEUSDT",
+  "side": "LONG",
+  "zone": [
+   0.000545,
+   0.0005313365408884062
+  ],
+  "tps": [
+   0.0005791586477789845,
+   0.000606485566002172,
+   0.0006474759433369534
+  ],
+  "sl": 0.0004944452012871031,
+  "ts": 1796210558.7781065,
+  "entered": false,
+  "entry_ts": null,
+  "hits": [],
+  "closed": false,
+  "outcome": null,
+  "dry": false,
+  "score": 5
+ },
+ {
   "sym": "UUSDT",
   "side": "LONG",
   "zone": [
