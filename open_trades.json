@@ -1838,6 +1838,28 @@
   "score": 4
  },
  {
+  "sym": "MARSCOINUSDT",
+  "side": "LONG",
+  "zone": [
+   0.0453,
+   0.04408324075810902
+  ],
+  "tps": [
+   0.04834189810472744,
+   0.0507754165885094,
+   0.05442569431418233
+  ],
+  "sl": 0.04079799080500338,
+  "ts": 1796271332.950688,
+  "entered": false,
+  "entry_ts": null,
+  "hits": [],
+  "closed": false,
+  "outcome": null,
+  "dry": false,
+  "score": 4
+ },
+ {
   "sym": "UUSDT",
   "side": "LONG",
   "zone": [
