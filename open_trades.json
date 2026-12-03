@@ -1860,6 +1860,28 @@
   "score": 4
  },
  {
+  "sym": "ALGOUSDT",
+  "side": "LONG",
+  "zone": [
+   0.1004,
+   0.0978911889065058
+  ],
+  "tps": [
+   0.1066720277337355,
+   0.1116896499207239,
+   0.1192160832012065
+  ],
+  "sl": 0.09111739895407148,
+  "ts": 1796317477.967678,
+  "entered": false,
+  "entry_ts": null,
+  "hits": [],
+  "closed": false,
+  "outcome": null,
+  "dry": false,
+  "score": 4
+ },
+ {
   "sym": "UUSDT",
   "side": "LONG",
   "zone": [
