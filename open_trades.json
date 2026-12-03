@@ -1882,6 +1882,28 @@
   "score": 4
  },
  {
+  "sym": "STRKUSDT",
+  "side": "LONG",
+  "zone": [
+   0.03703,
+   0.03551670977867702
+  ],
+  "tps": [
+   0.04081322555330745,
+   0.04383980599595341,
+   0.04837967665992235
+  ],
+  "sl": 0.03143082618110498,
+  "ts": 1796329010.0466945,
+  "entered": false,
+  "entry_ts": null,
+  "hits": [],
+  "closed": false,
+  "outcome": null,
+  "dry": false,
+  "score": 4
+ },
+ {
   "sym": "UUSDT",
   "side": "LONG",
   "zone": [
