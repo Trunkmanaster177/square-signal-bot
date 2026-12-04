@@ -1,26 +1,58 @@
 """
-Binance Square Signal Bot
-- Scans high-volume USDT futures coins on Binance
-- Analyses trend (EMA), momentum (RSI), volatility (ATR), volume spike, breakout
-- Builds a Long/Short setup with entry zone, 3 TPs and SL
-- Posts in the same format every 2 hours with a cute girly tone
+Binance Square Signal Bot  v2  --  "fewer, better, clearer"
 
-Setup:
-  pip install requests
-  export SQUARE_API_KEY="your_binance_square_openapi_key"
-  export DRY_RUN=true      # prints the post only. Set to false to really post.
-  python square_signal_bot.py
+What changed vs v1
+  * Researches each coin on 3 timeframes (1H entry, 4H + Daily trend), plus Bitcoin's
+    trend, funding rate and open interest, instead of 1H indicators only.
+  * Scores every setup out of 100 and gives a grade (A+ / A / B). Weak setups are not posted.
+  * Stop-loss sits beyond the last swing high/low; targets are 1R / 2R / 3R and are
+    shortened if a support/resistance wall is in the way.
+  * Frequency control: minimum gap between signals, max per day, max open signals and
+    max in the same direction (all adjustable with env vars below).
+  * Only real USDT perpetual coins (what the trade bot can actually trade); stablecoins,
+    wrapped / tokenised assets and leveraged tokens are skipped.
+  * Posts are written in plain English with a position-size example.
+  * Tracker bug fixed: one bad symbol no longer blocks tracking of all other trades.
+  * Built-in back-test:  python square_signal_bot.py --backtest BTCUSDT,ETHUSDT,SOLUSDT --days 90
+
+Env (all optional)
+  SQUARE_API_KEY, TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID, BRAND_NAME, DRY_RUN=true|false, RUN_ONCE=true
+  MIN_SCORE=70        minimum score out of 100 (A+ >= 85, A >= 78, B >= 70)
+  MIN_GAP_HOURS=4     minimum hours between two signals
+  MAX_PER_DAY=4       maximum signals in 24h
+  MAX_OPEN=3          maximum signals still running at the same time
+  MAX_SAME_SIDE=2     maximum open signals in the same direction (coins move together)
+  MIN_RR=1.8          minimum reward:risk to TP2
+  MAX_SL_PCT=3.5      skip setups whose stop is further than this (%)
+  MIN_QVOL_USD=20000000   minimum 24h volume
+  TOP_N=40 DEEP_N=8   coins screened / coins researched in depth
+  FORCE_SYMBOL=SOL    manual run for one coin (skips the frequency rules and min score)
+  FORCE=true          skip the frequency rules only
 """
-import os, time, json, copy, random, logging, requests
+import os, sys, time, json, copy, random, logging, bisect, requests
 
 API_KEY = os.getenv("SQUARE_API_KEY", "")
 DRY_RUN = os.getenv("DRY_RUN", "true").lower() != "false"
-POST_EVERY = 2 * 60 * 60          # 2 hours
-TOP_N = 25                        # scan top N coins by 24h volume
-MIN_SCORE = 4                     # minimum setup score (out of 6)
-SQUARE_URL = "https://www.binance.com/bapi/composite/v1/public/pgc/openApi/content/add"
-FAPI = "https://data-api.binance.vision"   # public market data, works from GitHub servers
-STABLES = ("USDC", "FDUSD", "TUSD", "BUSD")
+
+def _num(name, default): return float(os.getenv(name, default))
+MIN_SCORE     = int(_num("MIN_SCORE", 70))
+MIN_GAP_HOURS = _num("MIN_GAP_HOURS", 4)
+MAX_PER_DAY   = int(_num("MAX_PER_DAY", 4))
+MAX_OPEN      = int(_num("MAX_OPEN", 3))
+MAX_SAME_SIDE = int(_num("MAX_SAME_SIDE", 2))
+MIN_RR        = _num("MIN_RR", 1.8)
+MAX_SL_PCT    = _num("MAX_SL_PCT", 3.5)
+MIN_QVOL      = _num("MIN_QVOL_USD", 20_000_000)
+TOP_N         = int(_num("TOP_N", 40))
+DEEP_N        = int(_num("DEEP_N", 8))
+SCAN_EVERY    = int(_num("SCAN_EVERY_MIN", 60)) * 60      # only used in loop mode (VPS)
+H_MS = 3_600_000
+
+FAPI = "https://data-api.binance.vision"        # public spot data, works from GitHub servers
+FAPI_FUT = "https://fapi.binance.com"           # futures data (may be blocked from some servers)
+STABLES = ("USDC", "FDUSD", "TUSD", "BUSD", "USDP", "USDE", "USD1", "RLUSD", "RWUSD", "BFUSD",
+           "XUSD", "AEUR", "EUR", "EURI", "U", "PAXG", "XAUT", "WBTC", "WBETH", "BETH")
+EXTRA_EXCLUDE = tuple(x.strip().upper() for x in os.getenv("EXCLUDE", "").split(",") if x.strip())
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
 STATE_FILE = "recent.json"        # remembers last coins so it does not repeat
@@ -31,11 +63,14 @@ except Exception:
 
 
 # ---------- indicators ----------
-def ema(vals, n):
-    k, e = 2 / (n + 1), vals[0]
+def ema_series(vals, n):
+    k, out = 2 / (n + 1), [vals[0]]
     for v in vals[1:]:
-        e = v * k + e * (1 - k)
-    return e
+        out.append(v * k + out[-1] * (1 - k))
+    return out
+
+def ema(vals, n):
+    return ema_series(vals, n)[-1]
 
 def rsi(closes, n=14):
     gains = losses = 0.0
@@ -56,148 +91,309 @@ def atr(h, l, c, n=14):
         a = (a * (n - 1) + t) / n
     return a
 
+def adx(h, l, c, n=14):
+    """(ADX, +DI, -DI). ADX above ~22 means the market is really trending, below ~15 = choppy."""
+    if len(c) < 2 * n + 2: return 0.0, 0.0, 0.0
+    tr, pdm, mdm = [], [], []
+    for i in range(1, len(c)):
+        up, dn = h[i] - h[i - 1], l[i - 1] - l[i]
+        pdm.append(up if up > dn and up > 0 else 0.0)
+        mdm.append(dn if dn > up and dn > 0 else 0.0)
+        tr.append(max(h[i] - l[i], abs(h[i] - c[i - 1]), abs(l[i] - c[i - 1])))
+    a_s, p_s, m_s = sum(tr[:n]), sum(pdm[:n]), sum(mdm[:n])
+    dxs, pdi, mdi = [], 0.0, 0.0
+    for i in range(n, len(tr) + 1):
+        if i > n:
+            a_s += tr[i - 1] - a_s / n; p_s += pdm[i - 1] - p_s / n; m_s += mdm[i - 1] - m_s / n
+        pdi = 100 * p_s / a_s if a_s else 0.0
+        mdi = 100 * m_s / a_s if a_s else 0.0
+        dxs.append(100 * abs(pdi - mdi) / (pdi + mdi) if pdi + mdi else 0.0)
+    ax = sum(dxs[:n]) / min(n, len(dxs))
+    for x in dxs[n:]:
+        ax = (ax * (n - 1) + x) / n
+    return ax, pdi, mdi
+
+def macd_hist(c):
+    """(histogram now, histogram one candle ago). Positive and rising = buying momentum."""
+    e12, e26 = ema_series(c, 12), ema_series(c, 26)
+    m = [a - b for a, b in zip(e12, e26)]
+    sig = ema_series(m, 9)
+    return m[-1] - sig[-1], m[-2] - sig[-2]
+
+def swings(h, l, w=5):
+    """Swing highs / lows = a candle higher (lower) than the w candles on each side."""
+    hi, lo = [], []
+    for i in range(w, len(h) - w):
+        if h[i] == max(h[i - w:i + w + 1]): hi.append(h[i])
+        if l[i] == min(l[i - w:i + w + 1]): lo.append(l[i])
+    return hi, lo
+
+def cols(k):
+    return ([float(x[1]) for x in k], [float(x[2]) for x in k], [float(x[3]) for x in k],
+            [float(x[4]) for x in k], [float(x[5]) for x in k])
+
+def trend_dir(k):
+    """+1 = uptrend (price > EMA50 > EMA200), -1 = downtrend, 0 = mixed / not enough data."""
+    c = [float(x[4]) for x in k]
+    if len(c) < 60: return 0
+    e50, e200 = ema(c, 50), ema(c, min(200, len(c)))
+    if c[-1] > e50 > e200: return 1
+    if c[-1] < e50 < e200: return -1
+    return 0
+
 def fmt(p):
     if p >= 100: return f"{p:.2f}"
     if p >= 1: return f"{p:.3f}"
     if p >= 0.01: return f"{p:.5f}"
     return f"{p:.8f}"
 
+def grade(score):
+    return "A+" if score >= 85 else "A" if score >= 78 else "B" if score >= 70 else "C"
 
-FAPI_FUT = "https://fapi.binance.com"
 
-def get_klines(sym, interval, limit, start=None):
-    """Spot data first, then futures (for futures-only symbols like XAUUSDT)."""
+# ---------- market data ----------
+def get_klines(sym, interval, limit, start=None, end=None):
+    """Spot data first, then futures (for futures-only symbols)."""
     params = {"symbol": sym, "interval": interval, "limit": limit}
     if start: params["startTime"] = start
+    if end: params["endTime"] = end
     last = None
     for url in (f"{FAPI}/api/v3/klines", f"{FAPI_FUT}/fapi/v1/klines"):
         try:
-            r = requests.get(url, params=params, timeout=15)
-            d = r.json()
+            d = requests.get(url, params=params, timeout=15).json()
             if isinstance(d, list) and d: return d
             last = d
         except Exception as e:
             last = e
     raise RuntimeError(f"no candle data for {sym}: {last}")
 
+def futures_universe():
+    """Symbols that really trade as USDT perpetuals on Binance Futures; None if unreachable."""
+    try:
+        d = requests.get(f"{FAPI_FUT}/fapi/v1/exchangeInfo", timeout=15).json()
+        return {x["symbol"] for x in d["symbols"]
+                if x.get("status") == "TRADING" and x.get("contractType") == "PERPETUAL"
+                and x.get("quoteAsset") == "USDT" and x.get("underlyingType", "COIN") == "COIN"}
+    except Exception as e:
+        logging.warning("futures list unavailable (%s), using spot list only", type(e).__name__)
+        return None
 
-# ---------- market scan ----------
 def get_candidates():
     data = requests.get(f"{FAPI}/api/v3/ticker/24hr", timeout=15).json()
-    usdt = [d for d in data if d["symbol"].endswith("USDT")
-            and not d["symbol"].startswith(STABLES)]
-    usdt.sort(key=lambda d: float(d["quoteVolume"]), reverse=True)
-    return usdt[:TOP_N]
+    uni = futures_universe()
+    out = []
+    for d in data:
+        s = d["symbol"]
+        if not s.endswith("USDT"): continue
+        base = s[:-4]
+        if base in STABLES or base in EXTRA_EXCLUDE: continue
+        if base.endswith(("UP", "DOWN", "BULL", "BEAR")) and len(base) > 4: continue
+        if uni is not None and s not in uni: continue
+        last = float(d["lastPrice"] or 0)
+        if last <= 0 or (float(d["highPrice"]) - float(d["lowPrice"])) / last < 0.005: continue  # stable-like
+        out.append(d)
+    out.sort(key=lambda d: float(d["quoteVolume"]), reverse=True)
+    return out[:TOP_N]
 
-def analyse(sym):
-    k = get_klines(sym, "1h", 250)
-    o = [float(x[1]) for x in k]; h = [float(x[2]) for x in k]
-    l = [float(x[3]) for x in k]; c = [float(x[4]) for x in k]
-    v = [float(x[5]) for x in k]
+def futures_extras(sym):
+    """Funding rate and 6h open-interest change. None when the futures API is not reachable."""
+    out = {"funding": None, "oi_chg": None}
+    try:
+        r = requests.get(f"{FAPI_FUT}/fapi/v1/premiumIndex", params={"symbol": sym}, timeout=10)
+        out["funding"] = float(r.json()["lastFundingRate"])
+    except Exception: pass
+    try:
+        r = requests.get(f"{FAPI_FUT}/futures/data/openInterestHist",
+                         params={"symbol": sym, "period": "1h", "limit": 7}, timeout=10)
+        rows = r.json()
+        a0, a1 = float(rows[0]["sumOpenInterest"]), float(rows[-1]["sumOpenInterest"])
+        out["oi_chg"] = (a1 - a0) / a0 * 100
+    except Exception: pass
+    return out
 
-    price = c[-2]                     # last CLOSED candle
-    e20, e50, e200 = ema(c[:-1], 20), ema(c[:-1], 50), ema(c[:-1], 200)
-    r = rsi(c[:-1]); a = atr(h[:-1], l[:-1], c[:-1])
-    vol_ratio = v[-2] / (sum(v[-22:-2]) / 20)
-    hi20, lo20 = max(h[-23:-3]), min(l[-23:-3])
 
-    long_s = short_s = 0
-    why_l, why_s = [], []
-    if price > e50 > e200: long_s += 2; why_l.append("price is above EMA50 & EMA200 (strong uptrend)")
-    if price < e50 < e200: short_s += 2; why_s.append("price is below EMA50 & EMA200 (strong downtrend)")
-    if e20 > e50: long_s += 1; why_l.append("EMA20 is above EMA50")
-    if e20 < e50: short_s += 1; why_s.append("EMA20 is below EMA50")
-    if 45 <= r <= 65: long_s += 1; why_l.append(f"RSI {r:.0f} has room to run")
-    if 35 <= r <= 55: short_s += 1; why_s.append(f"RSI {r:.0f} still has room to fall")
-    if vol_ratio > 1.5:
-        if price > o[-2]: long_s += 1; why_l.append(f"volume spike {vol_ratio:.1f}x on a green candle")
-        else: short_s += 1; why_s.append(f"volume spike {vol_ratio:.1f}x on a red candle")
-    if price > hi20: long_s += 1; why_l.append("breakout above 20-candle high")
-    if price < lo20: short_s += 1; why_s.append("breakdown below 20-candle low")
-
-    side, score, why = ("LONG", long_s, why_l) if long_s >= short_s else ("SHORT", short_s, why_s)
-    return dict(sym=sym, side=side, score=score, why=why, price=price, atr=a, rsi=r, vol=vol_ratio)
-
-def build_levels(s):
-    p, a = s["price"], s["atr"]
-    d = 1 if s["side"] == "LONG" else -1
-    z1, z2 = p, p - d * 0.5 * a                    # entry zone (pullback)
+# ---------- levels ----------
+def build_levels(side, price, a, sw_hi, sw_lo):
+    """Entry zone = pullback of half an ATR. Stop = beyond the last swing point (1-2.5 ATR).
+    Targets = 1R / 2R / 3R, shortened if a swing high/low (wall) is in the way."""
+    d = 1 if side == "LONG" else -1
+    z1, z2 = price, price - d * 0.5 * a
     mid = (z1 + z2) / 2
-    return dict(zone=(z1, z2),
-                tps=[mid + d * m * a for m in (1.5, 2.5, 4.0)],
-                sl=mid - d * 1.6 * a)
+    if d == 1:
+        c = [x for x in sw_lo if x < z2]; swing = max(c) if c else None
+    else:
+        c = [x for x in sw_hi if x > z2]; swing = min(c) if c else None
+    risk = 1.6 * a
+    if swing is not None:
+        risk = min(max(abs(mid - swing) + 0.3 * a, 1.0 * a), 2.5 * a)
+    sl = mid - d * risk
+    walls = [x for x in (sw_hi if d == 1 else sw_lo) if d * (x - mid) > 0]
+    wall = min(walls, key=lambda x: abs(x - mid)) if walls else None
+    tps = [mid + d * m * risk for m in (1, 2, 3)]
+    if wall is not None:
+        lim = wall - d * 0.15 * a
+        for i in (0, 1):
+            if d * (tps[i] - lim) > 0: tps[i] = lim
+    room = abs(wall - mid) / risk if wall is not None else 99.0
+    return dict(zone=(z1, z2), tps=tps, sl=sl, risk=risk, room=room, wall=wall)
+
+
+# ---------- the research engine ----------
+def research(sym, k1, k4, k1d, btc_dir, extra=None, qvol=None, relax=False):
+    """Pure function (closed candles in, verdict out), so it can be back-tested.
+    Score /100 = Trend 30 + Momentum 25 + Participation 15 + Market context 20 + Structure 10."""
+    extra = extra or {}
+    if len(k1) < 210:
+        return dict(sym=sym, reject="not enough history")
+    o, h, l, c, v = cols(k1)
+    price = c[-1]
+    e20, e50, e200 = ema(c, 20), ema(c, 50), ema(c, 200)
+    r, a = rsi(c), atr(h, l, c)
+    adx_v, pdi, mdi = adx(h, l, c)
+    mh, mh_prev = macd_hist(c)
+    avg_v = sum(v[-21:-1]) / 20
+    vol = v[-1] / avg_v if avg_v else 1.0
+    hi20, lo20 = max(h[-21:-1]), min(l[-21:-1])
+    atr_pct = a / price * 100
+    t4, t1d = trend_dir(k4), trend_dir(k1d)
+    if sym == "BTCUSDT": btc_dir = t4
+    base = dict(sym=sym, price=price, atr=a, rsi=r, vol=vol, adx=adx_v, t4=t4, t1d=t1d,
+                btc_dir=btc_dir, funding=extra.get("funding"), oi=extra.get("oi_chg"))
+    if atr_pct < 0.25: return dict(base, reject="too quiet (stablecoin-like)")
+    if atr_pct > 6: return dict(base, reject=f"too wild (ATR {atr_pct:.1f}%)")
+    if qvol is not None and qvol < MIN_QVOL: return dict(base, reject="24h volume too low")
+    sw_hi, sw_lo = swings(h[-150:], l[-150:])
+    green = c[-1] > o[-1]
+
+    cands = []
+    for side, d in (("LONG", 1), ("SHORT", -1)):
+        word = "up" if d == 1 else "down"
+        items, warns, veto = [], [], None
+        # --- Trend (30)
+        if t4 == d: items.append((12, f"4H trend is {word} (price vs EMA50/EMA200)"))
+        elif t4 == 0: items.append((4, None))
+        else: veto = "the 4H trend is against it"
+        if t1d == d: items.append((8, f"Daily trend is {word} too"))
+        elif t1d == 0: items.append((3, None))
+        if (price - e50) * d > 0 and (e50 - e200) * d > 0: items.append((6, f"1H trend is {word} (price vs EMA50/EMA200)"))
+        if (e20 - e50) * d > 0: items.append((4, f"EMA20 is {'above' if d == 1 else 'below'} EMA50 (short-term agrees)"))
+        # --- Momentum (25)
+        if adx_v >= 22 and (pdi - mdi) * d > 0: items.append((10, f"ADX {adx_v:.0f}: the move has real strength"))
+        elif adx_v >= 18 and (pdi - mdi) * d > 0: items.append((5, f"ADX {adx_v:.0f}: trend is building"))
+        elif adx_v < 15: warns.append(f"market is choppy (ADX {adx_v:.0f}), moves may fade")
+        if (d == 1 and 45 <= r <= 65) or (d == -1 and 35 <= r <= 55):
+            items.append((7, f"RSI {r:.0f}: room left to run"))
+        if (d == 1 and r > 75) or (d == -1 and r < 25):
+            veto = veto or f"RSI {r:.0f} is already extreme"
+        elif (d == 1 and r > 68) or (d == -1 and r < 32):
+            warns.append(f"RSI {r:.0f} is getting stretched")
+        if mh * d > 0 and (mh - mh_prev) * d > 0: items.append((8, "MACD momentum is rising"))
+        elif mh * d > 0: items.append((4, "MACD momentum is positive"))
+        # --- Participation (15)
+        cd = green if d == 1 else not green
+        if vol >= 1.5 and cd: items.append((8, f"Volume {vol:.1f}x normal on a {'green' if d == 1 else 'red'} candle"))
+        elif vol >= 1.2 and cd: items.append((4, f"Volume {vol:.1f}x normal"))
+        if (d == 1 and price > hi20) or (d == -1 and price < lo20):
+            items.append((7, f"Breakout of the last 20 candles' {'high' if d == 1 else 'low'}"))
+        # --- Market context (20)
+        if btc_dir == d: items.append((10, f"Bitcoin's 4H trend is {word} as well"))
+        elif btc_dir == 0: items.append((5, None))
+        elif sym != "BTCUSDT": veto = veto or "Bitcoin's 4H trend is against it"
+        f = extra.get("funding")
+        if f is None: items.append((2, None))
+        elif f * d > 0.0005:
+            warns.append(f"funding {f * 100:.3f}%: crowded {'longs' if d == 1 else 'shorts'}, squeeze risk")
+        else: items.append((5, f"Funding rate {f * 100:.3f}%: not crowded"))
+        oi = extra.get("oi_chg")
+        if oi is None: items.append((2, None))
+        elif oi > 2 and (c[-1] - c[-7]) * d > 0: items.append((5, f"Open interest +{oi:.1f}% while price moves our way (new money)"))
+        elif oi < -3: warns.append(f"open interest {oi:.1f}%: traders are closing positions")
+        else: items.append((1, None))
+        # --- Safety checks
+        if (price - e20) * d > 2.5 * a: veto = veto or "price is already stretched far from its average (chasing)"
+        lv = build_levels(side, price, a, sw_hi, sw_lo)
+        mid = sum(lv["zone"]) / 2
+        sl_pct = lv["risk"] / mid * 100
+        rr = abs(lv["tps"][1] - mid) / lv["risk"]
+        if sl_pct > MAX_SL_PCT: veto = veto or f"stop would be {sl_pct:.1f}% away (too wide)"
+        if rr < MIN_RR: veto = veto or f"a {'resistance' if d == 1 else 'support'} wall is too close (R:R {rr:.1f})"
+        # --- Structure (10)
+        if lv["room"] >= 3: items.append((10, "Clear path: no major wall before TP2"))
+        elif lv["room"] >= 2.2: items.append((6, "Fairly clear path to TP2"))
+        else: items.append((2, None))
+        score = int(round(sum(p for p, _ in items)))
+        why = [t for p, t in sorted(items, key=lambda x: -x[0]) if t and p > 0]
+        cands.append(dict(base, side=side, score=score, why=why, warns=warns, lv=lv,
+                          sl_pct=sl_pct, rr=rr, veto=veto))
+    ok = cands if relax else [x for x in cands if not x["veto"]]
+    if not ok:
+        top = max(cands, key=lambda x: x["score"])
+        return dict(base, reject=f"{top['side']} {top['score']}/100 blocked: {top['veto']}")
+    best = max(ok, key=lambda x: x["score"])
+    if best["veto"]: best["warns"].insert(0, f"normal rules would block this ({best['veto']})")
+    best["grade"] = grade(best["score"])
+    return best
 
 
 # ---------- post writer ----------
 BRAND = os.getenv("BRAND_NAME", "Crypto Signals")
-INTROS = ["Heyyy traders 💖", "Hi cuties ✨", "Gm gm lovelies 🌸", "Hello my crypto fam 💕", "Heyy besties 🎀"]
-OUTROS = ["Trade smart, stay cute & manage your risk okay? 💗", "Don't forget your stop loss, babes 🌷",
-          "Patience pays, loves ✨", "Risk 1-2% only, pretty please 🥺💖"]
-QUESTIONS = ["🗳 Are you taking this trade? Comment 🔥 if yes or 🧊 if you're waiting!",
+INTROS = ["Hey traders 💖", "Hi everyone ✨", "Gm gm 🌸", "Hello crypto fam 💕"]
+OUTROS = ["Trade smart and manage your risk 💗", "Patience pays, no need to chase ✨",
+          "Small risk, steady growth 🌷", "Always use your stop loss 💖"]
+QUESTIONS = ["🗳 Taking this trade? Comment 🔥 for yes, 🧊 for waiting!",
              "💬 Long or short, what's YOUR view? Tell me below 👇",
-             "👀 Which target hits first, TP1, TP2 or TP3? Drop your guess!",
-             "🤔 Would you trade this one? Comment YES or NO and I'll reply to everyone 💕"]
+             "👀 Which target hits first, TP1, TP2 or TP3? Drop your guess!"]
+MOODS = {1: "up 🟢", -1: "down 🔴", 0: "sideways ⚪"}
 
-def money(x):
-    for div, suf in ((1e9, "B"), (1e6, "M"), (1e3, "K")):
-        if x >= div: return f"${x / div:.1f}{suf}"
-    return f"${x:.0f}"
-
-def hook(s, coin):
-    breakout = any("breakout" in w or "breakdown" in w for w in s["why"])
-    if s["vol"] > 2:
-        return f"🔥 Volume on ${coin} just exploded ({s['vol']:.1f}x the average)! Here's my setup 👇"
-    if breakout:
-        return f"🚨 ${coin} just {'broke out' if s['side'] == 'LONG' else 'broke down'}! Don't miss this one 👀"
-    return random.choice([f"✨ Heyy besties! ${coin} is giving a clean {s['side'].lower()} setup 💖",
-                          f"🌸 Gm lovelies! I found a high-volume setup on ${coin} 👀",
-                          f"💕 Hi cuties! Today's top pick is ${coin} 🎯"])
+def simple_summary(s, coin):
+    up = s["side"] == "LONG"; d = 1 if up else -1; w = "up" if up else "down"
+    parts = []
+    if s["t4"] == d and s["t1d"] == d: parts.append(f"the bigger charts (4H and daily) both point {w}")
+    elif s["t4"] == d: parts.append(f"the 4H chart points {w}")
+    if s["adx"] >= 22: parts.append("the move has real strength")
+    if s["vol"] >= 1.5: parts.append(f"volume is {s['vol']:.1f}x normal")
+    if not parts: parts.append("several indicators lean the same way")
+    return (f"{coin} could keep {'rising' if up else 'falling'}: " + ", ".join(parts) +
+            f". The plan is to {'buy a small dip' if up else 'sell a small bounce'} inside the zone, not to chase.")
 
 def build_post(s, lv=None):
-    lv = lv or build_levels(s)
+    lv = lv or s["lv"]
     coin = s["sym"].replace("USDT", ""); tag = "$" + coin
     side = s["side"]; d = 1 if side == "LONG" else -1
     z1, z2 = lv["zone"]; mid = (z1 + z2) / 2; tps = lv["tps"]; sl = lv["sl"]
     rr = abs(tps[1] - mid) / abs(mid - sl)
+    sl_pct = abs(mid - sl) / mid * 100
     pc = lambda x: f"{(x - mid) / mid * 100 * d:+.2f}%"
-    reasons = "\n".join(f"✅ {w}" for w in s["why"][:4]) or "✅ Mixed signals, so keep position size small"
-    extra = ""
-    if s.get("chg") is not None: extra += f" | 24h {s['chg']:+.1f}%"
-    if s.get("qvol"): extra += f" | Vol {money(s['qvol'])}"
-    dot = "🟢 LONG" if side == "LONG" else "🔴 SHORT"
-    return f"""{hook(s, coin)}
+    dot = "🟢 BUY / LONG" if side == "LONG" else "🔴 SELL / SHORT"
+    why = "\n".join(f"✅ {w}" for w in s["why"][:5])
+    warn = "".join(f"\n⚠️ Heads-up: {w}" for w in s["warns"][:2])
+    size = 10 / (sl_pct / 100)                      # $10 risk (1% of a $1,000 account)
+    if s["vol"] >= 2: head = f"🔥 {tag} volume just jumped {s['vol']:.1f}x!"
+    else: head = f"{random.choice(INTROS)} New setup on {tag}"
+    return f"""{head}
 
-{dot} {tag} setup | ⏱ 1H
+{dot} {tag} | Grade {s['grade']} ({s['score']}/100) | Chart: 1H
 
-📍 Entry zone: {fmt(z1)} - {fmt(z2)}
-Take profit:
-🎯TP1: {fmt(tps[0])} ({pc(tps[0])})
-🎯TP2: {fmt(tps[1])} ({pc(tps[1])})
-🎯TP3: {fmt(tps[2])} ({pc(tps[2])})
-🛑 Stop loss: {fmt(sl)} ({pc(sl)})
-⚖️ Risk:Reward ≈ 1:{rr:.1f}
+📍 Entry zone: {fmt(z1)} - {fmt(z2)} (wait for price to come here)
+🎯 TP1: {fmt(tps[0])} ({pc(tps[0])})
+🎯 TP2: {fmt(tps[1])} ({pc(tps[1])})
+🎯 TP3: {fmt(tps[2])} ({pc(tps[2])})
+🛑 Stop loss: {fmt(sl)} ({pc(sl)}), exit here if wrong
+⚖️ Win about ${rr:.1f} for every $1 you risk
 
-🧠 Why this trade:
-{reasons}
-📊 Score {s['score']}/6{extra}
+📝 In simple words: {simple_summary(s, coin)}
 
-💡 Tip: wait for price to tap the zone, don't chase. Move SL to entry after TP1.
+🔍 What the research found:
+{why}
+🌍 Bitcoin 4H trend: {MOODS[s['btc_dir']]}{warn}
+
+🧮 Example: $1,000 account, risk 1% = $10. Stop is {sl_pct:.1f}% away, so position size is about ${size:,.0f}.
+▶️ Skip it if price never reaches the zone within 12h. After TP1, move your stop to entry.
 
 {random.choice(QUESTIONS)}
-
-Trade {tag} Here👇
-
 {random.choice(OUTROS)}
 ⚠️ Not financial advice. DYOR.
-#BinanceSquare #Crypto #TradingSignals #{coin} #Futures #{'Long' if side == 'LONG' else 'Short'}"""
-
-
-# ---------- chart image ----------
-def ema_series(vals, n):
-    k, out = 2 / (n + 1), [vals[0]]
-    for v in vals[1:]:
-        out.append(v * k + out[-1] * (1 - k))
-    return out
+#BinanceSquare #{coin} #TradingSignals #Futures #{'Long' if side == 'LONG' else 'Short'}"""
 
 def make_chart(t, path):
     """Dark, Binance-style 1:1 chart: candles, EMA20/50, volume, entry zone, TP/SL pills, R:R zones."""
@@ -289,7 +485,7 @@ def make_chart(t, path):
     axv.set_yticks([])
 
     fig.text(0.04, 0.945, f"{coin}/USDT", fontsize=21, weight="bold", color=TXT, va="center")
-    sub = f"1H  ·  R:R 1:{rr:.1f}" + (f"  ·  Score {t['score']}/6" if t.get("score") else "")
+    sub = f"1H  ·  R:R 1:{rr:.1f}" + (f"  ·  Grade {t['grade']} ({t['score']}/100)" if t.get("grade") else "")
     fig.text(0.04, 0.897, sub, fontsize=9.5, color=MUTED, va="center")
     fig.text(0.96, 0.943, "▲ LONG" if d == 1 else "▼ SHORT", fontsize=13, weight="bold", color=BG,
              ha="right", va="center", bbox=dict(boxstyle="round,pad=0.45", fc=GREEN if d == 1 else RED, ec="none"))
@@ -382,6 +578,7 @@ def post_to_square(text, image=None):
     return sq_ok or tg_ok
 
 
+
 # ---------- target tracker ----------
 TRADES_FILE = "open_trades.json"
 ENTRY_TIMEOUT = 12 * 3600         # entry never touched -> cancel silently
@@ -404,38 +601,37 @@ def pct(entry, price, side):
     return (price - entry) / entry * 100 * (1 if side == "LONG" else -1)
 
 def track_record(trades):
-    done = [t for t in trades if t["closed"] and t.get("outcome") in ("TP", "SL")][-20:]
+    done = [t for t in trades if t["closed"] and not t.get("dry") and t.get("outcome") in ("TP", "SL")][-20:]
     if len(done) < 3: return ""
     wins = sum(1 for t in done if t["hits"])
-    return f"\n📊 Track record (last {len(done)} closed signals): {wins}/{len(done)} reached at least TP1"
+    return f"\n📊 Last {len(done)} finished signals: {wins} reached TP1 or better, {len(done) - wins} hit the stop first"
 
-def build_update(t, trades, n_new, sl_hit):
+def build_update(t, trades, new_tps, sl_hit):
     coin = t["sym"].replace("USDT", ""); tag = "$" + coin
     entry = sum(t["zone"]) / 2; side = t["side"]; hits = t["hits"]
-    if len(hits) == 3: head = "🏆 ALL targets smashed! Amazing 💖"
-    elif sl_hit and hits: head = f"💫 TP{len(hits)} was hit, then price reversed to SL"
-    elif sl_hit: head = "💔 Stop loss hit. It's part of trading, stay disciplined babes"
-    else: head = f"🎉 TP{len(hits)} HIT! Yayyy"
+    if len(hits) == 3: head = "🏆 All 3 targets reached!"
+    elif sl_hit and hits: head = f"TP{len(hits)} was reached first, then price turned back to the stop"
+    elif sl_hit: head = "🛑 Stop loss hit. A small, planned loss is part of trading."
+    else: head = f"🎉 TP{len(hits)} reached!"
     lines = []
     for i, tp in enumerate(t["tps"]):
         if i < len(hits):
-            lines.append(f"🎯TP{i+1}: {fmt(tp)} ✅ {pct(entry, tp, side):+.2f}% in {fmt_dur(hits[i] - t['entry_ts'])}")
+            lines.append(f"🎯 TP{i+1}: {fmt(tp)} ✅ {pct(entry, tp, side):+.2f}% after {fmt_dur(hits[i] - t['entry_ts'])}")
         else:
-            lines.append(f"🎯TP{i+1}: {fmt(tp)} " + ("➖" if sl_hit else "⏳"))
-    sl_line = f"Stop loss: {fmt(t['sl'])} " + (f"❌ {pct(entry, t['sl'], side):+.2f}%" if sl_hit else "")
-    since = fmt_dur(time.time() - t["ts"])
+            lines.append(f"🎯 TP{i+1}: {fmt(tp)} " + ("➖" if sl_hit else "⏳ still running"))
+    sl_line = f"🛑 Stop loss: {fmt(t['sl'])} " + (f"❌ {pct(entry, t['sl'], side):+.2f}%" if sl_hit else "")
+    tip = "\n💡 Tip: move your stop to your entry price now so this trade can't turn into a loss." \
+        if len(hits) == 1 and not sl_hit else ""
     return f"""{random.choice(INTROS)}
 
 {head}
 
-{tag} {side.title()} update.
-Entry zone: {fmt(t['zone'][0])} - {fmt(t['zone'][1])}
+{tag} {side.title()} update
+📍 Entry zone: {fmt(t['zone'][0])} - {fmt(t['zone'][1])}
 {chr(10).join(lines)}
 {sl_line}
+⏱ Time since signal: {fmt_dur(time.time() - t['ts'])}{tip}{track_record(trades)}
 
-⏱ Time since signal: {since}{track_record(trades)}
-
-Trade {tag} Here👇
 ⚠️ Not financial advice. DYOR.
 #{coin} #TargetHit #TradingSignals #BinanceSquare"""
 
@@ -446,39 +642,68 @@ def check_trades():
         if t["closed"]: continue
         if t.get("dry") and not DRY_RUN:          # test trade, never posted live
             t["closed"], t["outcome"] = True, "dry"; continue
-        n = copy.deepcopy(t)
-        d = 1 if n["side"] == "LONG" else -1
-        top, bot = max(n["zone"]), min(n["zone"])
-        k = get_klines(n["sym"], "5m", 1000, int(n["ts"] * 1000))
-        before, sl_hit = len(n["hits"]), False
-        for c in k:
-            ct, hi, lo = c[0] / 1000, float(c[2]), float(c[3])
-            if not n["entered"]:
-                if lo <= top and hi >= bot: n["entered"], n["entry_ts"] = True, ct
-                else: continue
-            if (lo <= n["sl"]) if d == 1 else (hi >= n["sl"]):   # SL checked first = conservative
-                sl_hit = True; break
-            while len(n["hits"]) < 3:
-                tp = n["tps"][len(n["hits"])]
-                if (hi >= tp) if d == 1 else (lo <= tp): n["hits"].append(ct)
-                else: break
-            if len(n["hits"]) == 3: break
-        new_tps = len(n["hits"]) - before
-        if sl_hit or len(n["hits"]) == 3:
-            n["closed"], n["outcome"] = True, ("SL" if sl_hit else "TP")
-        elif not n["entered"] and now - n["ts"] > ENTRY_TIMEOUT:
-            n["closed"], n["outcome"] = True, "cancelled"
-        elif now - n["ts"] > TRADE_EXPIRY:
-            n["closed"], n["outcome"] = True, "expired"
-        if new_tps or sl_hit:
-            snapshot = trades[:idx] + [n] + trades[idx + 1:]
-            if post_to_square(build_update(n, snapshot, new_tps, sl_hit),
-                              safe_chart(n, f"chart_update_{n['sym']}.png")):
-                trades[idx] = n
-        else:
-            trades[idx] = n                          # silent changes (entered/cancelled/expired)
+        if now - t["ts"] > TRADE_EXPIRY + 6 * 3600:   # ancient or stuck: close quietly, never post old news
+            t["closed"], t["outcome"] = True, "expired"; continue
+        try:                                      # one bad symbol must not block the others
+            n = copy.deepcopy(t)
+            d = 1 if n["side"] == "LONG" else -1
+            top, bot = max(n["zone"]), min(n["zone"])
+            k = get_klines(n["sym"], "5m", 1000, int(n["ts"] * 1000))
+            before, sl_hit = len(n["hits"]), False
+            for c in k:
+                ct, hi, lo = c[0] / 1000, float(c[2]), float(c[3])
+                if not n["entered"]:
+                    if lo <= top and hi >= bot: n["entered"], n["entry_ts"] = True, ct
+                    else: continue
+                if (lo <= n["sl"]) if d == 1 else (hi >= n["sl"]):   # SL checked first = conservative
+                    sl_hit = True; break
+                while len(n["hits"]) < 3:
+                    tp = n["tps"][len(n["hits"])]
+                    if (hi >= tp) if d == 1 else (lo <= tp): n["hits"].append(ct)
+                    else: break
+                if len(n["hits"]) == 3: break
+            new_tps = len(n["hits"]) - before
+            if sl_hit or len(n["hits"]) == 3:
+                n["closed"], n["outcome"] = True, ("SL" if sl_hit else "TP")
+            elif not n["entered"] and now - n["ts"] > ENTRY_TIMEOUT:
+                n["closed"], n["outcome"] = True, "cancelled"
+            elif now - n["ts"] > TRADE_EXPIRY:
+                n["closed"], n["outcome"] = True, "expired"
+            if new_tps or sl_hit:
+                snapshot = trades[:idx] + [n] + trades[idx + 1:]
+                if post_to_square(build_update(n, snapshot, new_tps, sl_hit),
+                                  safe_chart(n, f"chart_update_{n['sym']}.png")):
+                    trades[idx] = n
+            else:
+                trades[idx] = n                      # silent changes (entered/cancelled/expired)
+        except Exception as e:
+            logging.warning("tracker skipped %s: %s", t["sym"], e)
     save_trades(trades)
 
+
+# ---------- frequency control ----------
+def gate(trades):
+    """Decides whether a new signal is allowed right now."""
+    now = time.time()
+    mine = [t for t in trades if bool(t.get("dry")) == DRY_RUN]
+    if mine:
+        gap = (now - max(t["ts"] for t in mine)) / 3600
+        if gap < MIN_GAP_HOURS: return False, f"cooldown: last signal {gap:.1f}h ago (min {MIN_GAP_HOURS:g}h)"
+    if sum(1 for t in mine if now - t["ts"] < 86400) >= MAX_PER_DAY:
+        return False, f"daily limit reached ({MAX_PER_DAY} signals in 24h)"
+    if sum(1 for t in mine if not t["closed"]) >= MAX_OPEN:
+        return False, f"{MAX_OPEN} signals are still running"
+    return True, ""
+
+
+# ---------- main run ----------
+def deep_research(t, btc_dir, k1, relax=False):
+    sym = t["symbol"]
+    k4 = get_klines(sym, "4h", 250)[:-1]
+    k1d = get_klines(sym, "1d", 250)[:-1]
+    res = research(sym, k1, k4, k1d, btc_dir, futures_extras(sym), float(t["quoteVolume"]), relax)
+    res["chg"] = float(t["priceChangePercent"]); res["qvol"] = float(t["quoteVolume"])
+    return res
 
 def run_once():
     try:
@@ -486,39 +711,136 @@ def run_once():
     except Exception as e:
         logging.error("Tracker failed: %s", e)
     trades = load_trades()
-    active = {t["sym"] for t in trades if not t["closed"]}
     forced = os.getenv("FORCE_SYMBOL", "").strip().upper()
+    if not forced and os.getenv("FORCE", "false").lower() != "true":
+        ok, why_not = gate(trades)
+        if not ok:
+            logging.info("No new signal: %s", why_not); return
+    mine_open = [t for t in trades if not t["closed"] and bool(t.get("dry")) == DRY_RUN]
+    active = {t["sym"] for t in trades if not t["closed"]}
+    sides = [t["side"] for t in mine_open]
+    btc_dir = trend_dir(get_klines("BTCUSDT", "4h", 250)[:-1])
+    logging.info("Bitcoin 4H trend: %s", MOODS[btc_dir])
+
     if forced:                                    # manual run for one chosen symbol
-        best = analyse(forced if forced.endswith("USDT") else forced + "USDT")
-        logging.info("Forced symbol %s, score %s/6", best["sym"], best["score"])
+        sym = forced if forced.endswith("USDT") else forced + "USDT"
+        tk = next(x for x in requests.get(f"{FAPI}/api/v3/ticker/24hr", timeout=15).json() if x["symbol"] == sym)
+        best = deep_research(tk, btc_dir, get_klines(sym, "1h", 250)[:-1], relax=True)
+        if "reject" in best:
+            logging.info("Forced symbol %s: %s", sym, best["reject"]); return
+        logging.info("Forced symbol %s, score %s/100", sym, best["score"])
     else:
-        results = []
+        # stage 1: cheap screen of the busiest coins, keep the most active trends
+        pool = []
         for t in get_candidates():
+            if t["symbol"] in recent or t["symbol"] in active: continue
             try:
-                r = analyse(t["symbol"])
-                r["chg"] = float(t["priceChangePercent"]); r["qvol"] = float(t["quoteVolume"])
-                results.append(r)
+                k1 = get_klines(t["symbol"], "1h", 250)[:-1]
+                _, h, l, c, v = cols(k1)
+                avg = sum(v[-21:-1]) / 20
+                pool.append((adx(h, l, c)[0] + 5 * min(v[-1] / avg if avg else 1, 3), t, k1))
             except Exception as e:
                 logging.warning("skip %s: %s", t["symbol"], e)
-        good = [r for r in results if r["score"] >= MIN_SCORE
-                and r["sym"] not in recent and r["sym"] not in active]
+        pool.sort(key=lambda x: -x[0])
+        # stage 2: deep research (4H, daily, funding, open interest) on the best few
+        results = []
+        for _, t, k1 in pool[:DEEP_N]:
+            try:
+                r = deep_research(t, btc_dir, k1)
+                results.append(r)
+                logging.info("%s -> %s", t["symbol"], r.get("reject") or f"{r['side']} {r['score']}/100 ({r['grade']})")
+            except Exception as e:
+                logging.warning("research failed %s: %s", t["symbol"], e)
+        good = [r for r in results if "reject" not in r and r["score"] >= MIN_SCORE
+                and sides.count(r["side"]) < MAX_SAME_SIDE]
         if not good:
-            logging.info("No high-quality setup this round, skipping post."); return
+            logging.info("No setup good enough this round (need %s+/100), skipping post.", MIN_SCORE); return
         best = max(good, key=lambda r: (r["score"], r["vol"]))
-    lv = build_levels(best)
+    lv = best["lv"]
     sig = dict(sym=best["sym"], side=best["side"], zone=list(lv["zone"]), tps=lv["tps"],
-               sl=lv["sl"], ts=time.time(), hits=[], score=best["score"])
+               sl=lv["sl"], ts=time.time(), hits=[], score=best["score"], grade=best["grade"])
     if post_to_square(build_post(best, lv), safe_chart(sig, "chart_signal.png")):
-        recent.append(best["sym"]); del recent[:-4]
+        recent.append(best["sym"]); del recent[:-8]
         json.dump(recent, open(STATE_FILE, "w"))
         trades.append(dict(sym=best["sym"], side=best["side"], zone=list(lv["zone"]),
                            tps=lv["tps"], sl=lv["sl"], ts=time.time(), entered=False,
                            entry_ts=None, hits=[], closed=False, outcome=None, dry=DRY_RUN,
-                           score=best["score"]))
+                           score=best["score"], grade=best["grade"]))
         save_trades(trades)
 
 
+# ---------- back-test ----------
+def fetch_history(sym, interval, n):
+    out, end = [], None
+    while len(out) < n:
+        batch = get_klines(sym, interval, 1000, end=end)
+        out = batch + out
+        end = batch[0][0] - 1
+        if len(batch) < 1000: break
+    return out[-n:]
+
+def simulate(k1, i, res):
+    """Walk forward from candle i like the live tracker. Result in R (1R = distance to stop),
+    exiting a third at each target; unfinished thirds are closed at the final price."""
+    lv = res["lv"]; d = 1 if res["side"] == "LONG" else -1
+    top, bot = max(lv["zone"]), min(lv["zone"]); mid = (top + bot) / 2; risk = lv["risk"]
+    rs = [(tp - mid) * d / risk for tp in lv["tps"]]
+    entered, hits, end = False, 0, min(i + 73, len(k1))
+    for j in range(i + 1, end):
+        hi, lo = float(k1[j][2]), float(k1[j][3])
+        if not entered:
+            if j - i > 12: return None
+            if lo <= top and hi >= bot: entered = True
+            else: continue
+        if (lo <= lv["sl"]) if d == 1 else (hi >= lv["sl"]):
+            return (sum(rs[:hits]) - (3 - hits)) / 3, hits, True
+        while hits < 3 and ((hi >= lv["tps"][hits]) if d == 1 else (lo <= lv["tps"][hits])): hits += 1
+        if hits == 3: return sum(rs) / 3, 3, False
+    if not entered: return None
+    last = (float(k1[end - 1][4]) - mid) * d / risk
+    return (sum(rs[:hits]) + (3 - hits) * last) / 3, hits, False
+
+def backtest(symbols, days):
+    H4, D1 = 4 * H_MS, 24 * H_MS
+    btc = [x[:] for x in fetch_history("BTCUSDT", "4h", 1000)[:-1]]
+    btc_close = [x[0] + H4 for x in btc]
+    rows = []
+    for sym in symbols:
+        k1 = fetch_history(sym, "1h", days * 24 + 300)[:-1]
+        k4 = fetch_history(sym, "4h", 1000)[:-1]; kd = fetch_history(sym, "1d", 500)[:-1]
+        c4 = [x[0] + H4 for x in k4]; cd = [x[0] + D1 for x in kd]
+        i = 250
+        while i < len(k1):
+            t_end = k1[i][0] + H_MS
+            n4, nd, nb = bisect.bisect_right(c4, t_end), bisect.bisect_right(cd, t_end), bisect.bisect_right(btc_close, t_end)
+            res = research(sym, k1[max(0, i - 299):i + 1], k4[max(0, n4 - 300):n4], kd[max(0, nd - 300):nd],
+                           trend_dir(btc[max(0, nb - 300):nb]))
+            if "reject" not in res and res["score"] >= MIN_SCORE:
+                sim = simulate(k1, i, res)
+                if sim: rows.append((res["grade"],) + sim)
+                i += 8; continue
+            i += 1
+    if not rows:
+        print("No signals in this period (try more days, more symbols or a lower MIN_SCORE)."); return
+    def line(name, r):
+        n = len(r)
+        print(f"{name:>6}: {n:3d} signals | reached TP1+: {sum(1 for x in r if x[2]) / n * 100:4.0f}% | "
+              f"stopped out: {sum(1 for x in r if x[3]) / n * 100:4.0f}% | avg {sum(x[1] for x in r) / n:+.2f}R per trade")
+    print(f"\nBACK-TEST  {len(symbols)} coins, ~{days} days, min score {MIN_SCORE} (fees ignored, funding/OI neutral)")
+    line("ALL", rows)
+    for g in ("A+", "A", "B"):
+        sub = [x for x in rows if x[0] == g]
+        if sub: line(g, sub)
+    print("Past results do not guarantee future results. Use this to compare settings, not to predict profit.")
+
+
 if __name__ == "__main__":
+    if "--backtest" in sys.argv:
+        a = sys.argv
+        syms = a[a.index("--backtest") + 1].upper().split(",")
+        days = int(a[a.index("--days") + 1]) if "--days" in a else 90
+        backtest([s if s.endswith("USDT") else s + "USDT" for s in syms], days)
+        raise SystemExit
     if os.getenv("RUN_ONCE", "false").lower() == "true":   # GitHub Actions mode
         run_once()
         raise SystemExit
@@ -527,4 +849,4 @@ if __name__ == "__main__":
             run_once()
         except Exception as e:
             logging.error("Run failed: %s", e)
-        time.sleep(POST_EVERY)
+        time.sleep(SCAN_EVERY)
