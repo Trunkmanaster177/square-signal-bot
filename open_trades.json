@@ -15,7 +15,9 @@
   "ts": 1796317477.967678,
   "entered": true,
   "entry_ts": 1796317500.0,
-  "hits": [],
+  "hits": [
+   1796387100.0
+  ],
   "closed": false,
   "outcome": null,
   "dry": false,
