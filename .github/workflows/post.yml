@@ -24,6 +24,19 @@ on:
     - cron: "51 21 * * *"
     - cron: "0 23 * * *"
   workflow_dispatch:
+    inputs:
+      mode:
+        description: "run = normal | diagnose = check Binance/Telegram connection | test = diagnose + send a Telegram test message"
+        required: false
+        default: "run"
+      dry_run:
+        description: "Test only: print the post, do not publish"
+        required: false
+        default: "false"
+      force_symbol:
+        description: "Optional: force one coin, e.g. SOL (skips frequency rules)"
+        required: false
+        default: ""
 
 permissions:
   contents: write
@@ -46,9 +59,23 @@ jobs:
           SQUARE_API_KEY: ${{ secrets.SQUARE_API_KEY }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-          DRY_RUN: "false"
+          DRY_RUN: ${{ github.event.inputs.dry_run || 'false' }}
+          FORCE_SYMBOL: ${{ github.event.inputs.force_symbol || '' }}
+          MODE: ${{ github.event.inputs.mode || 'run' }}
           RUN_ONCE: "true"
-        run: python square_signal_bot.py
+          # --- signal frequency and quality (all optional) ---
+          MIN_SCORE: "70"        # higher = fewer, stronger signals (78 = A grade only)
+          QUIET_HOURS: "10"      # after this many hours with no signal...
+          QUIET_MIN_SCORE: "62"  # ...accept a slightly lower score
+          MIN_GAP_HOURS: "4"     # minimum hours between two signals
+          MAX_PER_DAY: "4"
+          MAX_OPEN: "3"
+          MAX_SAME_SIDE: "2"
+          MAX_SL_PCT: "3.5"
+        run: |
+          if [ "$MODE" = "diagnose" ]; then python square_signal_bot.py --diagnose
+          elif [ "$MODE" = "test" ]; then python square_signal_bot.py --diagnose --send-test
+          else python square_signal_bot.py; fi
       - name: Save chart previews
         uses: actions/upload-artifact@v4
         if: always()
@@ -57,6 +84,7 @@ jobs:
           path: chart_*.png
           if-no-files-found: ignore
       - name: Save state
+        if: always()
         run: |
           git config user.name "signal-bot"
           git config user.email "bot@users.noreply.github.com"
