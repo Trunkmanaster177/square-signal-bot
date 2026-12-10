@@ -23,9 +23,9 @@ Env (all optional)
   MAX_PER_DAY=4       maximum signals in 24h
   MAX_OPEN=3          maximum signals still running at the same time
   MAX_SAME_SIDE=2     maximum open signals in the same direction (coins move together)
-  MIN_RR=1.8          minimum reward:risk to TP2
+  MIN_ROOM_R=0.6      block the signal if support/resistance is closer than this (in R) to the entry
   MAX_SL_PCT=3.5      skip setups whose stop is further than this (%)
-  MIN_QVOL_USD=20000000   minimum 24h volume
+  MIN_QVOL_USD=8000000    minimum 24h spot volume
   TOP_N=40 DEEP_N=12  coins screened / coins researched in depth
   FORCE_SYMBOL=SOL    manual run for one coin (skips the frequency rules and min score)
   FORCE=true          skip the frequency rules only
@@ -42,9 +42,9 @@ MIN_GAP_HOURS = _num("MIN_GAP_HOURS", 4)
 MAX_PER_DAY   = int(_num("MAX_PER_DAY", 4))
 MAX_OPEN      = int(_num("MAX_OPEN", 3))
 MAX_SAME_SIDE = int(_num("MAX_SAME_SIDE", 2))
-MIN_RR        = _num("MIN_RR", 1.8)
+MIN_ROOM      = _num("MIN_ROOM_R", 0.6)      # a wall closer than this (in R) to the entry blocks the signal
 MAX_SL_PCT    = _num("MAX_SL_PCT", 3.5)
-MIN_QVOL      = _num("MIN_QVOL_USD", 20_000_000)
+MIN_QVOL      = _num("MIN_QVOL_USD", 8_000_000)
 TOP_N         = int(_num("TOP_N", 40))
 DEEP_N        = int(_num("DEEP_N", 12))
 QUIET_HOURS   = _num("QUIET_HOURS", 10)        # no signal for this long -> accept a slightly lower score
@@ -235,7 +235,7 @@ def futures_extras(sym):
 # ---------- levels ----------
 def build_levels(side, price, a, sw_hi, sw_lo):
     """Entry zone = pullback of half an ATR. Stop = beyond the last swing point (1-2.5 ATR).
-    Targets = 1R / 2R / 3R, shortened if a swing high/low (wall) is in the way."""
+    Targets = 1R / 2R / 3R; TP1 is shortened if a swing high/low (wall) sits before it."""
     d = 1 if side == "LONG" else -1
     z1, z2 = price, price - d * 0.5 * a
     mid = (z1 + z2) / 2
@@ -252,8 +252,7 @@ def build_levels(side, price, a, sw_hi, sw_lo):
     tps = [mid + d * m * risk for m in (1, 2, 3)]
     if wall is not None:
         lim = wall - d * 0.15 * a
-        for i in (0, 1):
-            if d * (tps[i] - lim) > 0: tps[i] = lim
+        if d * (tps[0] - lim) > 0: tps[0] = lim          # only TP1 is shortened; TP2/TP3 stay as stretch targets
     room = abs(wall - mid) / risk if wall is not None else 99.0
     return dict(zone=(z1, z2), tps=tps, sl=sl, risk=risk, room=room, wall=wall)
 
@@ -319,13 +318,14 @@ def research(sym, k1, k4, k1d, btc_dir, extra=None, qvol=None, relax=False):
         if btc_dir == d: items.append((10, f"Bitcoin's 4H trend is {word} as well"))
         elif btc_dir == 0: items.append((5, None))
         elif sym != "BTCUSDT": veto = veto or "Bitcoin's 4H trend is against it"
+        maxp = 100
         f = extra.get("funding")
-        if f is None: items.append((2, None))
+        if f is None: maxp -= 5                      # data unavailable: score out of what we could measure
         elif f * d > 0.0005:
             warns.append(f"funding {f * 100:.3f}%: crowded {'longs' if d == 1 else 'shorts'}, squeeze risk")
         else: items.append((5, f"Funding rate {f * 100:.3f}%: not crowded"))
         oi = extra.get("oi_chg")
-        if oi is None: items.append((2, None))
+        if oi is None: maxp -= 5
         elif oi > 2 and (c[-1] - c[-7]) * d > 0: items.append((5, f"Open interest +{oi:.1f}% while price moves our way (new money)"))
         elif oi < -3: warns.append(f"open interest {oi:.1f}%: traders are closing positions")
         else: items.append((1, None))
@@ -336,12 +336,13 @@ def research(sym, k1, k4, k1d, btc_dir, extra=None, qvol=None, relax=False):
         sl_pct = lv["risk"] / mid * 100
         rr = abs(lv["tps"][1] - mid) / lv["risk"]
         if sl_pct > MAX_SL_PCT: veto = veto or f"stop would be {sl_pct:.1f}% away (too wide)"
-        if rr < MIN_RR: veto = veto or f"a {'resistance' if d == 1 else 'support'} wall is too close (R:R {rr:.1f})"
+        if lv["room"] < MIN_ROOM: veto = veto or f"a {'resistance' if d == 1 else 'support'} level is right on top of the entry ({lv['room']:.1f}R away)"
         # --- Structure (10)
         if lv["room"] >= 3: items.append((10, "Clear path: no major wall before TP2"))
         elif lv["room"] >= 2.2: items.append((6, "Fairly clear path to TP2"))
         else: items.append((2, None))
-        score = int(round(sum(p for p, _ in items)))
+        if lv["room"] < 2: warns.append(f"{'resistance' if d == 1 else 'support'} only {lv['room']:.1f}R away, TP2/TP3 may stall there")
+        score = int(round(sum(p for p, _ in items) / maxp * 100))
         why = [t for p, t in sorted(items, key=lambda x: -x[0]) if t and p > 0]
         cands.append(dict(base, side=side, score=score, why=why, warns=warns, lv=lv,
                           sl_pct=sl_pct, rr=rr, veto=veto))
