@@ -26,7 +26,7 @@ Env (all optional)
   MIN_RR=1.8          minimum reward:risk to TP2
   MAX_SL_PCT=3.5      skip setups whose stop is further than this (%)
   MIN_QVOL_USD=20000000   minimum 24h volume
-  TOP_N=40 DEEP_N=8   coins screened / coins researched in depth
+  TOP_N=40 DEEP_N=12  coins screened / coins researched in depth
   FORCE_SYMBOL=SOL    manual run for one coin (skips the frequency rules and min score)
   FORCE=true          skip the frequency rules only
 """
@@ -46,7 +46,7 @@ MIN_RR        = _num("MIN_RR", 1.8)
 MAX_SL_PCT    = _num("MAX_SL_PCT", 3.5)
 MIN_QVOL      = _num("MIN_QVOL_USD", 20_000_000)
 TOP_N         = int(_num("TOP_N", 40))
-DEEP_N        = int(_num("DEEP_N", 8))
+DEEP_N        = int(_num("DEEP_N", 12))
 QUIET_HOURS   = _num("QUIET_HOURS", 10)        # no signal for this long -> accept a slightly lower score
 QUIET_MIN     = int(_num("QUIET_MIN_SCORE", 62))
 SCAN_EVERY    = int(_num("SCAN_EVERY_MIN", 60)) * 60      # only used in loop mode (VPS)
@@ -178,15 +178,24 @@ def get_klines(sym, interval, limit, start=None, end=None):
     raise RuntimeError(f"no candle data for {sym}: {last}")
 
 def futures_universe():
-    """Symbols that really trade as USDT perpetuals on Binance Futures; None if unreachable."""
+    """Real crypto coins that have a USDT perpetual. Binance futures first; GitHub servers are often
+    geo-blocked there, so fall back to OKX's public list (real, liquid coins only); None if both fail."""
     try:
-        d = requests.get(f"{FAPI_FUT}/fapi/v1/exchangeInfo", timeout=15).json()
-        return {x["symbol"] for x in d["symbols"]
-                if x.get("status") == "TRADING" and x.get("contractType") == "PERPETUAL"
-                and x.get("quoteAsset") == "USDT" and x.get("underlyingType", "COIN") == "COIN"}
+        d = SESSION.get(f"{FAPI_FUT}/fapi/v1/exchangeInfo", timeout=15).json()
+        u = {x["symbol"] for x in d["symbols"]
+             if x.get("status") == "TRADING" and x.get("contractType") == "PERPETUAL"
+             and x.get("quoteAsset") == "USDT" and x.get("underlyingType", "COIN") == "COIN"}
+        if u: logging.info("coin list: Binance futures (%s perpetuals)", len(u)); return u
     except Exception as e:
-        logging.warning("futures list unavailable (%s), using spot list only", type(e).__name__)
-        return None
+        logging.warning("Binance futures list unavailable (%s)", type(e).__name__)
+    try:
+        d = SESSION.get("https://www.okx.com/api/v5/public/instruments", params={"instType": "SWAP"}, timeout=15).json()
+        u = {x["instId"].split("-")[0] + "USDT" for x in d["data"]
+             if x["instId"].endswith("-USDT-SWAP") and x.get("state") == "live"}
+        if u: logging.info("coin list: OKX perpetuals as backup (%s coins)", len(u)); return u
+    except Exception as e:
+        logging.warning("OKX list unavailable (%s)", type(e).__name__)
+    return None
 
 def get_candidates():
     data = requests.get(f"{FAPI}/api/v3/ticker/24hr", timeout=15).json()
@@ -199,6 +208,7 @@ def get_candidates():
         if base in STABLES or base in EXTRA_EXCLUDE: continue
         if base.endswith(("UP", "DOWN", "BULL", "BEAR")) and len(base) > 4: continue
         if uni is not None and s not in uni: continue
+        if uni is None and base.endswith("B") and len(base) >= 4: continue     # tokenised stocks (NVDAB...)
         last = float(d["lastPrice"] or 0)
         if last <= 0 or (float(d["highPrice"]) - float(d["lowPrice"])) / last < 0.005: continue  # stable-like
         out.append(d)
