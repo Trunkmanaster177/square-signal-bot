@@ -1,4 +1,3 @@
-
 name: Binance Square Signal Bot
 
 on:
@@ -24,28 +23,16 @@ on:
     - cron: "42 20 * * *"
     - cron: "51 21 * * *"
     - cron: "0 23 * * *"
-
   workflow_dispatch:
     inputs:
       mode:
-        description: "run = normal | diagnose = check Binance/Telegram | test = diagnose + Telegram test"
+        description: "run = normal | diagnose = check Binance/Telegram connection | test = diagnose + send a Telegram test message"
         required: false
         default: "run"
-        type: choice
-        options:
-          - run
-          - diagnose
-          - test
-
       dry_run:
         description: "Test only: print the post, do not publish"
         required: false
         default: "false"
-        type: choice
-        options:
-          - "false"
-          - "true"
-
       force_symbol:
         description: "Optional: force one coin, e.g. SOL (skips frequency rules)"
         required: false
@@ -61,83 +48,34 @@ concurrency:
 jobs:
   post:
     runs-on: ubuntu-latest
-
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Setup Python
-        uses: actions/setup-python@v5
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-
-      - name: Install dependencies
-        run: |
-          python -m pip install --upgrade pip
-          pip install -r requirements.txt
-
-      - name: Verify bot files
-        run: |
-          echo "Current directory: $(pwd)"
-          echo "Python version:"
-          python --version
-          echo "Bot file:"
-          ls -l square_signal_bot.py
-          echo "Bot entrypoint:"
-          tail -n 30 square_signal_bot.py
-
+      - run: pip install -r requirements.txt
       - name: Run bot
         env:
           SQUARE_API_KEY: ${{ secrets.SQUARE_API_KEY }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-
           DRY_RUN: ${{ github.event.inputs.dry_run || 'false' }}
           FORCE_SYMBOL: ${{ github.event.inputs.force_symbol || '' }}
           MODE: ${{ github.event.inputs.mode || 'run' }}
-
           RUN_ONCE: "true"
-
-          # Signal frequency and quality
-          MIN_SCORE: "70"
-          QUIET_HOURS: "10"
-          QUIET_MIN_SCORE: "62"
-          MIN_GAP_HOURS: "4"
+          # --- signal frequency and quality (all optional) ---
+          MIN_SCORE: "70"        # higher = fewer, stronger signals (78 = A grade only)
+          QUIET_HOURS: "10"      # after this many hours with no signal...
+          QUIET_MIN_SCORE: "62"  # ...accept a slightly lower score
+          MIN_GAP_HOURS: "4"     # minimum hours between two signals
           MAX_PER_DAY: "4"
           MAX_OPEN: "3"
           MAX_SAME_SIDE: "2"
           MAX_SL_PCT: "3.5"
-
         run: |
-          set -e
-
-          echo "=================================="
-          echo "BINANCE SQUARE SIGNAL BOT"
-          echo "Selected MODE: [$MODE]"
-          echo "=================================="
-
-          case "$MODE" in
-            diagnose)
-              echo "Running diagnostics only..."
-              python square_signal_bot.py --diagnose
-              ;;
-
-            test)
-              echo "Running diagnostics + Telegram test..."
-              python square_signal_bot.py --diagnose --send-test
-              ;;
-
-            run)
-              echo "Running normal signal scan..."
-              python square_signal_bot.py
-              ;;
-
-            *)
-              echo "ERROR: Unknown MODE: $MODE"
-              exit 1
-              ;;
-          esac
-
+          if [ "$MODE" = "diagnose" ]; then python square_signal_bot.py --diagnose
+          elif [ "$MODE" = "test" ]; then python square_signal_bot.py --diagnose --send-test
+          else python square_signal_bot.py; fi
       - name: Save chart previews
         uses: actions/upload-artifact@v4
         if: always()
@@ -145,18 +83,11 @@ jobs:
           name: charts
           path: chart_*.png
           if-no-files-found: ignore
-
       - name: Save state
         if: always()
         run: |
           git config user.name "signal-bot"
           git config user.email "bot@users.noreply.github.com"
-
           git pull --rebase || true
-
           git add recent.json open_trades.json || true
-
-          git diff --cached --quiet || (
-            git commit -m "update state" &&
-            git push
-          )
+          git diff --cached --quiet || (git commit -m "update state" && git push)
