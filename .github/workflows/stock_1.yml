@@ -72,5 +72,6 @@ jobs:
           git config user.name "stock-bot"
           git config user.email "bot@users.noreply.github.com"
           git pull --rebase || true
-          git add stock_recent.json stock_trades.json || true
+          git add stock_recent.json || true
+          git add stock_trades.json || true
           git diff --cached --quiet || (git commit -m "update stock state" && git push)
