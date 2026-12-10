@@ -18,6 +18,7 @@ What changed vs v1
 Env (all optional)
   SQUARE_API_KEY, TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID, BRAND_NAME, DRY_RUN=true|false, RUN_ONCE=true
   MIN_SCORE=70        minimum score out of 100 (A+ >= 85, A >= 78, B >= 70)
+  QUIET_HOURS=10 QUIET_MIN_SCORE=62   after 10h without a signal, accept B- setups (62+)
   MIN_GAP_HOURS=4     minimum hours between two signals
   MAX_PER_DAY=4       maximum signals in 24h
   MAX_OPEN=3          maximum signals still running at the same time
@@ -30,6 +31,7 @@ Env (all optional)
   FORCE=true          skip the frequency rules only
 """
 import os, sys, time, json, copy, random, logging, bisect, requests
+from concurrent.futures import ThreadPoolExecutor
 
 API_KEY = os.getenv("SQUARE_API_KEY", "")
 DRY_RUN = os.getenv("DRY_RUN", "true").lower() != "false"
@@ -45,12 +47,13 @@ MAX_SL_PCT    = _num("MAX_SL_PCT", 3.5)
 MIN_QVOL      = _num("MIN_QVOL_USD", 20_000_000)
 TOP_N         = int(_num("TOP_N", 40))
 DEEP_N        = int(_num("DEEP_N", 8))
+QUIET_HOURS   = _num("QUIET_HOURS", 10)        # no signal for this long -> accept a slightly lower score
+QUIET_MIN     = int(_num("QUIET_MIN_SCORE", 62))
 SCAN_EVERY    = int(_num("SCAN_EVERY_MIN", 60)) * 60      # only used in loop mode (VPS)
 H_MS = 3_600_000
 
 FAPI = "https://data-api.binance.vision"        # public spot data, works from GitHub servers
-FAPI_FUT = "https://fapi.binance.com"           # primary USD-M futures API
-FUTURE_HOSTS = tuple(dict.fromkeys([FAPI_FUT] + [f"https://fapi{i}.binance.com" for i in range(1, 5)]))
+FAPI_FUT = "https://fapi.binance.com"           # futures data (may be blocked from some servers)
 STABLES = ("USDC", "FDUSD", "TUSD", "BUSD", "USDP", "USDE", "USD1", "RLUSD", "RWUSD", "BFUSD",
            "XUSD", "AEUR", "EUR", "EURI", "U", "PAXG", "XAUT", "WBTC", "WBETH", "BETH")
 EXTRA_EXCLUDE = tuple(x.strip().upper() for x in os.getenv("EXCLUDE", "").split(",") if x.strip())
@@ -153,84 +156,41 @@ def grade(score):
 
 
 # ---------- market data ----------
-def _get_json(url, params=None, timeout=15):
-    """GET JSON and turn HTTP/API error payloads into useful, safe exceptions."""
-    response = requests.get(url, params=params, timeout=timeout)
-    response.raise_for_status()
-    data = response.json()
-    if isinstance(data, dict) and ("code" in data and data.get("code") not in (0, "0")):
-        raise RuntimeError(f"Binance API {data.get('code')}: {data.get('msg', data.get('message', 'request failed'))}")
-    return data
-
-
-def _futures_get(path, params=None, timeout=15):
-    """Try Binance USD-M Futures API hosts; some hosts may be unreachable from a runner."""
-    errors = []
-    for host in FUTURE_HOSTS:
-        try:
-            return _get_json(host + path, params=params, timeout=timeout)
-        except Exception as exc:
-            errors.append(f"{host.rsplit('/', 1)[-1]}: {type(exc).__name__}")
-    raise RuntimeError("all Binance Futures hosts failed (" + ", ".join(errors) + ")")
-
+SESSION = requests.Session()
 
 def get_klines(sym, interval, limit, start=None, end=None):
-    """Use Spot candles when listed; fall back to USD-M Futures candles for futures-only pairs."""
+    """Spot data first, then futures (for futures-only symbols). One retry on errors / rate limits."""
     params = {"symbol": sym, "interval": interval, "limit": limit}
-    if start is not None: params["startTime"] = start
-    if end is not None: params["endTime"] = end
-    errors = []
-    try:
-        data = _get_json(f"{FAPI}/api/v3/klines", params=params, timeout=15)
-        if isinstance(data, list) and data:
-            return data
-        errors.append("Spot returned no candle rows")
-    except Exception as exc:
-        errors.append(f"Spot: {type(exc).__name__}")
-    try:
-        data = _futures_get("/fapi/v1/klines", params=params, timeout=15)
-        if isinstance(data, list) and data:
-            return data
-        errors.append("Futures returned no candle rows")
-    except Exception as exc:
-        errors.append(f"Futures: {exc}")
-    raise RuntimeError(f"no candle data for {sym}: {'; '.join(errors)}")
-
+    if start: params["startTime"] = start
+    if end: params["endTime"] = end
+    last = None
+    for url in (f"{FAPI}/api/v3/klines", f"{FAPI_FUT}/fapi/v1/klines"):
+        for _ in range(2):
+            try:
+                r = SESSION.get(url, params=params, timeout=15)
+                d = r.json()
+                if isinstance(d, list) and d: return d
+                last = d
+                if r.status_code != 429 and r.status_code < 500: break
+            except Exception as e:
+                last = e
+            time.sleep(1.5)
+    raise RuntimeError(f"no candle data for {sym}: {last}")
 
 def futures_universe():
-    """Return active USDT-margined perpetual symbols; None only if every host is unavailable."""
+    """Symbols that really trade as USDT perpetuals on Binance Futures; None if unreachable."""
     try:
-        data = _futures_get("/fapi/v1/exchangeInfo", timeout=20)
-        symbols = data.get("symbols") if isinstance(data, dict) else None
-        if not isinstance(symbols, list):
-            raise RuntimeError("exchangeInfo response did not contain a symbols list")
-        universe = {
-            item["symbol"] for item in symbols
-            if isinstance(item, dict)
-            and item.get("symbol")
-            and item.get("status") == "TRADING"
-            and item.get("contractType") == "PERPETUAL"
-            and item.get("quoteAsset") == "USDT"
-        }
-        if not universe:
-            raise RuntimeError("exchangeInfo returned no active USDT perpetual symbols")
-        logging.info("Binance Futures universe loaded: %s USDT perpetual pairs", len(universe))
-        return universe
-    except Exception as exc:
-        logging.warning("Futures universe unavailable (%s); using Spot candidates as fallback", exc)
+        d = requests.get(f"{FAPI_FUT}/fapi/v1/exchangeInfo", timeout=15).json()
+        return {x["symbol"] for x in d["symbols"]
+                if x.get("status") == "TRADING" and x.get("contractType") == "PERPETUAL"
+                and x.get("quoteAsset") == "USDT" and x.get("underlyingType", "COIN") == "COIN"}
+    except Exception as e:
+        logging.warning("futures list unavailable (%s), using spot list only", type(e).__name__)
         return None
 
-
 def get_candidates():
-    data = _get_json(f"{FAPI}/api/v3/ticker/24hr", timeout=20)
-    if not isinstance(data, list):
-        raise RuntimeError("Binance Spot ticker endpoint did not return a list")
+    data = requests.get(f"{FAPI}/api/v3/ticker/24hr", timeout=15).json()
     uni = futures_universe()
-    if uni is None:
-        raise RuntimeError(
-            "Cannot verify Binance USDT perpetual eligibility; skipping this scan "
-            "instead of publishing Spot-only candidates."
-        )
     out = []
     for d in data:
         s = d["symbol"]
@@ -246,27 +206,19 @@ def get_candidates():
     return out[:TOP_N]
 
 def futures_extras(sym):
-    """Funding rate and 6h open-interest change; neutral if Futures data is unavailable."""
+    """Funding rate and 6h open-interest change. None when the futures API is not reachable."""
     out = {"funding": None, "oi_chg": None}
     try:
-        premium = _futures_get("/fapi/v1/premiumIndex", params={"symbol": sym}, timeout=12)
-        if isinstance(premium, dict) and premium.get("lastFundingRate") is not None:
-            out["funding"] = float(premium["lastFundingRate"])
-    except Exception as exc:
-        logging.debug("%s funding unavailable: %s", sym, type(exc).__name__)
+        r = requests.get(f"{FAPI_FUT}/fapi/v1/premiumIndex", params={"symbol": sym}, timeout=10)
+        out["funding"] = float(r.json()["lastFundingRate"])
+    except Exception: pass
     try:
-        rows = _futures_get(
-            "/futures/data/openInterestHist",
-            params={"symbol": sym, "period": "1h", "limit": 7},
-            timeout=12
-        )
-        if isinstance(rows, list) and len(rows) >= 2:
-            a0 = float(rows[0]["sumOpenInterest"])
-            a1 = float(rows[-1]["sumOpenInterest"])
-            if a0:
-                out["oi_chg"] = (a1 - a0) / a0 * 100
-    except Exception as exc:
-        logging.debug("%s open interest unavailable: %s", sym, type(exc).__name__)
+        r = requests.get(f"{FAPI_FUT}/futures/data/openInterestHist",
+                         params={"symbol": sym, "period": "1h", "limit": 7}, timeout=10)
+        rows = r.json()
+        a0, a1 = float(rows[0]["sumOpenInterest"]), float(rows[-1]["sumOpenInterest"])
+        out["oi_chg"] = (a1 - a0) / a0 * 100
+    except Exception: pass
     return out
 
 
@@ -453,8 +405,9 @@ def build_post(s, lv=None):
 ⚠️ Not financial advice. DYOR.
 #BinanceSquare #{coin} #TradingSignals #Futures #{'Long' if side == 'LONG' else 'Short'}"""
 
-def make_chart(t, path):
-    """Dark, Binance-style 1:1 chart: candles, EMA20/50, volume, entry zone, TP/SL pills, R:R zones."""
+def make_chart(t, path, allk=None):
+    """Dark 1:1 chart built to be read in 3 seconds: big BUY/SELL badge, gold entry zone, green profit
+    zone, red risk zone, labelled TP/STOP prices, a 5-box price strip and trend chips."""
     import matplotlib; matplotlib.use("Agg")
     import matplotlib.pyplot as plt
     from matplotlib.patches import Rectangle
@@ -462,8 +415,8 @@ def make_chart(t, path):
     BG, PANEL, GRID = "#0b0e11", "#12161c", "#1e2329"
     TXT, MUTED = "#eaecef", "#848e9c"
     GREEN, RED, GOLD, BLUE = "#0ecb81", "#f6465d", "#f0b90b", "#5aa9ff"
-    SHOW = 60
-    allk = get_klines(t["sym"], "1h", 200)
+    SHOW = 50
+    if allk is None: allk = get_klines(t["sym"], "1h", 200)
     closes_all = [float(c[4]) for c in allk]
     e20, e50 = ema_series(closes_all, 20)[-SHOW:], ema_series(closes_all, 50)[-SHOW:]
     k = allk[-SHOW:]; n = len(k)
@@ -471,18 +424,19 @@ def make_chart(t, path):
     cl = [float(c[4]) for c in k]; v = [float(c[5]) for c in k]
     side = t["side"]; d = 1 if side == "LONG" else -1
     top, bot = max(t["zone"]), min(t["zone"]); mid = (top + bot) / 2
-    tps, sl = t["tps"], t["sl"]
+    tps, sl, hits = t["tps"], t["sl"], t["hits"]
     rr = abs(tps[1] - mid) / abs(mid - sl)
-    coin = t["sym"].replace("USDT", "")
+    coin = t["sym"].replace("USDT", ""); word = "BUY" if d == 1 else "SELL"
+    pc = lambda x: f"{(x - mid) / mid * 100 * d:+.1f}%"
 
     fig = plt.figure(figsize=(7.2, 7.2), dpi=150, facecolor=BG)
-    gs = fig.add_gridspec(2, 1, height_ratios=[5, 1], hspace=0.03, left=0.03, right=0.97, top=0.855, bottom=0.085)
+    gs = fig.add_gridspec(2, 1, height_ratios=[5, 1], hspace=0.03, left=0.03, right=0.97, top=0.845, bottom=0.255)
     ax = fig.add_subplot(gs[0]); axv = fig.add_subplot(gs[1], sharex=ax)
     for a in (ax, axv):
         a.set_facecolor(PANEL); a.grid(color=GRID, lw=0.6); a.set_axisbelow(True)
         for sp in a.spines.values(): sp.set_visible(False)
         a.tick_params(colors=MUTED, labelsize=7, length=0); a.yaxis.tick_right()
-    xend = n + 27
+    xend, xl = n + 36, n + 16                       # xl = where the price labels start
     ax.set_xlim(-1, xend)
 
     def idx_of(ts):
@@ -494,36 +448,40 @@ def make_chart(t, path):
 
     ax.add_patch(Rectangle((x0, mid), xend - x0, tps[2] - mid, color=GREEN, alpha=0.07, lw=0))
     ax.add_patch(Rectangle((x0, mid), xend - x0, sl - mid, color=RED, alpha=0.10, lw=0))
-    ax.add_patch(Rectangle((x0, bot), xend - x0, top - bot, color=GOLD, alpha=0.22, lw=0))
+    ax.add_patch(Rectangle((x0, bot), xend - x0, top - bot, color=GOLD, alpha=0.30, lw=0))
     for i in range(n):
         col = GREEN if cl[i] >= o[i] else RED
         ax.vlines(i, l[i], h[i], color=col, lw=0.9, zorder=3)
         ax.add_patch(Rectangle((i - 0.32, min(o[i], cl[i])), 0.64, max(abs(cl[i] - o[i]), (h[i] - l[i]) * 0.02),
                                color=col, zorder=3))
         axv.bar(i, v[i], color=col, alpha=0.75, width=0.7)
-    ax.plot(range(n), e20, color=GOLD, lw=1.0, alpha=0.9, zorder=4)
-    ax.plot(range(n), e50, color=BLUE, lw=1.0, alpha=0.9, zorder=4)
+    ax.plot(range(n), e20[-n:], color=GOLD, lw=1.0, alpha=0.9, zorder=4, label="EMA 20")
+    ax.plot(range(n), e50[-n:], color=BLUE, lw=1.0, alpha=0.9, zorder=4, label="EMA 50")
+    ax.legend(loc="upper left", fontsize=7, frameon=False, labelcolor=MUTED, handlelength=1.4)
 
     labels = []
     def level(y, text, fc, tc, ec="none", ls="--", lc=None):
-        ax.hlines(y, x0, n + 1, color=lc or fc, ls=ls, lw=1.0, zorder=2)
+        ax.hlines(y, x0, xl - 1, color=lc or fc, ls=ls, lw=1.0, zorder=2)
         labels.append([y, text, fc, tc, ec])
-    pc = lambda x: f"{(x - mid) / mid * 100 * d:+.1f}%"
-    level(mid, f"ENTRY {fmt(mid)}", GOLD, BG, ls="-")
+    level(mid, f"{word} ZONE {fmt(mid)}", GOLD, BG, ls="-")
     for i, tp in enumerate(tps):
-        done = i < len(t["hits"])
-        level(tp, f"TP{i+1} {fmt(tp)} {pc(tp)}" + (" ✓" if done else ""),
+        done = i < len(hits)
+        level(tp, f"TP{i+1}  {fmt(tp)}  {pc(tp)}" + (" ✓" if done else ""),
               GREEN if done else BG, BG if done else GREEN, ec=GREEN, lc=GREEN, ls="-" if done else "--")
-    level(sl, f"SL {fmt(sl)} {pc(sl)}", RED, "white", ls="-")
-    ax.hlines(cl[-1], 0, n + 1, color=MUTED, ls=":", lw=0.8, zorder=2)
-    labels.append([cl[-1], fmt(cl[-1]), "#2b3139", TXT, "none"])
+    level(sl, f"STOP LOSS  {fmt(sl)}  {pc(sl)}", RED, "white", ls="-")
+    ax.hlines(cl[-1], 0, xl - 1, color=MUTED, ls=":", lw=0.8, zorder=2)
+    labels.append([cl[-1], f"NOW  {fmt(cl[-1])}", "#2b3139", TXT, "none"])
     ax.axvline(x0, color=MUTED, ls=":", lw=0.9, zorder=2)
-    for i, hts in enumerate(t["hits"]):
+    for i, hts in enumerate(hits):
         ax.scatter(idx_of(hts), tps[i], marker="*", s=230, color=GOLD, edgecolor="white", linewidth=0.6, zorder=7)
 
     levels = list(tps) + [sl, top, bot]
     lo, hi = min(l[-36:] + levels), max(h[-36:] + levels); pad = (hi - lo) * 0.12
     ax.set_ylim(lo - pad, hi + pad)
+    ax.text(n + 2.5, (mid + tps[1]) / 2, "PROFIT\nZONE", color=GREEN, fontsize=8, weight="bold", alpha=0.8,
+            va="center", ha="left", zorder=5, linespacing=1.0)
+    ax.text(n + 2.5, (mid + sl) / 2, "RISK\nZONE", color=RED, fontsize=8, weight="bold", alpha=0.8,
+            va="center", ha="left", zorder=5, linespacing=1.0)
     gap = (hi - lo + 2 * pad) * 0.055                      # keep price pills from overlapping
     labels.sort(key=lambda x: x[0])
     ys = [x[0] for x in labels]
@@ -531,31 +489,59 @@ def make_chart(t, path):
         if ys[i] - ys[i - 1] < gap: ys[i] = ys[i - 1] + gap
     shift = (sum(ys) - sum(x[0] for x in labels)) / len(ys)
     for (y0, text, fc, tc, ec), y in zip(labels, ys):
-        ax.text(n + 1.6, y - shift, text, color=tc, fontsize=7, weight="bold", va="center", ha="left", zorder=6,
+        ax.text(xl, y - shift, text, color=tc, fontsize=7, weight="bold", va="center", ha="left", zorder=6,
                 bbox=dict(boxstyle="round,pad=0.28", fc=fc, ec=ec, lw=0.8))
     ax.text(x0, hi + pad * 0.55, " SIGNAL", color=MUTED, fontsize=7, va="center", ha="left", zorder=6)
     ax.text(0.5, 0.5, BRAND, transform=ax.transAxes, fontsize=34, color="white", alpha=0.035,
             ha="center", va="center", rotation=18, weight="bold")
     plt.setp(ax.get_xticklabels(), visible=False)
-    ticks = list(range(0, n, 15))
+    ticks = list(range(0, n, 12))
     axv.set_xticks(ticks)
     axv.set_xticklabels([datetime.fromtimestamp(k[i][0] / 1000, timezone.utc).strftime("%d %b\n%H:%M") for i in ticks])
     axv.set_yticks([])
 
+    # ---- header
     fig.text(0.04, 0.945, f"{coin}/USDT", fontsize=21, weight="bold", color=TXT, va="center")
-    sub = f"1H  ·  R:R 1:{rr:.1f}" + (f"  ·  Grade {t['grade']} ({t['score']}/100)" if t.get("grade") else "")
-    fig.text(0.04, 0.897, sub, fontsize=9.5, color=MUTED, va="center")
-    fig.text(0.96, 0.943, "▲ LONG" if d == 1 else "▼ SHORT", fontsize=13, weight="bold", color=BG,
+    sub = f"1H chart  ·  Reward:Risk 1:{rr:.1f}" + (f"  ·  Grade {t['grade']} ({t['score']}/100)" if t.get("grade") else "")
+    fig.text(0.04, 0.903, sub, fontsize=9.5, color=MUTED, va="center")
+    fig.text(0.96, 0.945, "▲ BUY / LONG" if d == 1 else "▼ SELL / SHORT", fontsize=13, weight="bold", color=BG,
              ha="right", va="center", bbox=dict(boxstyle="round,pad=0.45", fc=GREEN if d == 1 else RED, ec="none"))
-    if t["hits"]:
-        fig.text(0.96, 0.895, f"TP{len(t['hits'])} HIT ✓", fontsize=9.5, weight="bold", color=GOLD, ha="right", va="center")
-    fig.text(0.04, 0.035, BRAND, fontsize=10, weight="bold", color=GOLD, va="center")
-    fig.text(0.96, 0.035, "Not financial advice  ·  DYOR", fontsize=8, color=MUTED, ha="right", va="center")
+    if hits: tip, tc = f"TP{len(hits)} reached ✓  ·  move your stop to entry to protect profit", GOLD
+    else: tip, tc = f"Wait for price to reach the gold {word} ZONE  ·  exit at the red STOP LOSS if wrong", TXT
+    fig.text(0.04, 0.867, tip, fontsize=8, color=tc, va="center")
+
+    # ---- price strip (5 boxes)
+    def box(x, w, y, hgt):
+        fig.add_artist(Rectangle((x, y), w, hgt, transform=fig.transFigure, fc=PANEL, ec=GRID, lw=1))
+    bw, gx = 0.18, 0.01
+    zone_txt = f"{fmt(top)} - {fmt(bot)}"
+    cells = [("ENTRY ZONE", zone_txt, "wait for price", GOLD),
+             ("STOP LOSS", fmt(sl), pc(sl), RED)] + \
+            [(f"TP{i+1}" + (" ✓" if i < len(hits) else ""), fmt(tp), pc(tp), GREEN) for i, tp in enumerate(tps)]
+    for i, (title, val, sub2, col) in enumerate(cells):
+        x = 0.03 + i * (bw + gx)
+        box(x, bw, 0.115, 0.078)
+        fig.text(x + bw / 2, 0.181, title, fontsize=6.5, color=MUTED, ha="center", va="center", weight="bold")
+        fig.text(x + bw / 2, 0.155, val, fontsize=8 if len(val) <= 14 else 6.3, color=col, ha="center", va="center", weight="bold")
+        fig.text(x + bw / 2, 0.129, sub2, fontsize=7, color=col, ha="center", va="center")
+
+    # ---- trend chips (green = agrees with the trade, red = against it)
+    if t.get("t4") is not None:
+        def arrow(x): return "▲" if x == 1 else "▼" if x == -1 else "▬"
+        def colr(x): return GREEN if x == d else RED if x == -d else MUTED
+        chips = [(f"4H {arrow(t['t4'])}", colr(t["t4"])), (f"DAILY {arrow(t['t1d'])}", colr(t["t1d"])),
+                 (f"BTC {arrow(t['btc'])}", colr(t["btc"])), (f"RSI {t['rsi']:.0f}", TXT),
+                 (f"VOL {t['vol']:.1f}x", GREEN if t["vol"] >= 1.5 else MUTED)]
+        for i, (txt, col) in enumerate(chips):
+            fig.text(0.03 + i * (bw + gx) + bw / 2, 0.078, txt, fontsize=8, weight="bold", color=col, ha="center",
+                     va="center", bbox=dict(boxstyle="round,pad=0.3", fc=PANEL, ec=GRID, lw=1))
+    fig.text(0.04, 0.032, BRAND, fontsize=10, weight="bold", color=GOLD, va="center")
+    fig.text(0.96, 0.032, "Not financial advice  ·  DYOR", fontsize=8, color=MUTED, ha="right", va="center")
     fig.savefig(path, facecolor=BG); plt.close(fig)
     return path
 
-def safe_chart(t, path):
-    try: return make_chart(t, path)
+def safe_chart(t, path, allk=None):
+    try: return make_chart(t, path, allk)
     except Exception as e:
         logging.warning("chart failed: %s", e); return None
 
@@ -757,11 +743,35 @@ def gate(trades):
 # ---------- main run ----------
 def deep_research(t, btc_dir, k1, relax=False):
     sym = t["symbol"]
-    k4 = get_klines(sym, "4h", 250)[:-1]
-    k1d = get_klines(sym, "1d", 250)[:-1]
+    with ThreadPoolExecutor(2) as ex:                         # 4H and daily candles at the same time
+        f4, fd = ex.submit(get_klines, sym, "4h", 250), ex.submit(get_klines, sym, "1d", 250)
+        k4, k1d = f4.result()[:-1], fd.result()[:-1]
     res = research(sym, k1, k4, k1d, btc_dir, futures_extras(sym), float(t["quoteVolume"]), relax)
-    res["chg"] = float(t["priceChangePercent"]); res["qvol"] = float(t["quoteVolume"])
+    res["chg"] = float(t["priceChangePercent"]); res["qvol"] = float(t["quoteVolume"]); res["k1"] = k1
     return res
+
+def scan(skip):
+    """Stage 1: quick screen of the busiest coins (parallel). Stage 2: deep research on the best few."""
+    btc_dir = trend_dir(get_klines("BTCUSDT", "4h", 250)[:-1])
+    def quick(t):
+        try:
+            k1 = get_klines(t["symbol"], "1h", 250)[:-1]
+            _, h, l, c, v = cols(k1)
+            avg = sum(v[-21:-1]) / 20
+            return adx(h, l, c)[0] + 5 * min(v[-1] / avg if avg else 1, 3), t, k1
+        except Exception as e:
+            logging.warning("skip %s: %s", t["symbol"], e); return None
+    cands = [t for t in get_candidates() if t["symbol"] not in skip]
+    with ThreadPoolExecutor(8) as ex:
+        pool = [x for x in ex.map(quick, cands) if x]
+    pool.sort(key=lambda x: -x[0])
+    def deep(x):
+        try: return deep_research(x[1], btc_dir, x[2])
+        except Exception as e:
+            logging.warning("research failed %s: %s", x[1]["symbol"], e); return None
+    with ThreadPoolExecutor(4) as ex:
+        results = [r for r in ex.map(deep, pool[:DEEP_N]) if r]
+    return btc_dir, len(cands), results
 
 def run_once():
     try:
@@ -769,62 +779,91 @@ def run_once():
     except Exception as e:
         logging.error("Tracker failed: %s", e)
     trades = load_trades()
+    now = time.time()
+    mine = [t for t in trades if bool(t.get("dry")) == DRY_RUN]
     forced = os.getenv("FORCE_SYMBOL", "").strip().upper()
     if not forced and os.getenv("FORCE", "false").lower() != "true":
         ok, why_not = gate(trades)
         if not ok:
             logging.info("No new signal: %s", why_not); return
-    mine_open = [t for t in trades if not t["closed"] and bool(t.get("dry")) == DRY_RUN]
     active = {t["sym"] for t in trades if not t["closed"]}
-    sides = [t["side"] for t in mine_open]
-    btc_dir = trend_dir(get_klines("BTCUSDT", "4h", 250)[:-1])
-    logging.info("Bitcoin 4H trend: %s", MOODS[btc_dir])
+    sides = [t["side"] for t in mine if not t["closed"]]
+    need = MIN_SCORE
+    if not mine or (now - max(t["ts"] for t in mine)) / 3600 > QUIET_HOURS:
+        need = min(MIN_SCORE, QUIET_MIN)              # quiet for a long time: accept slightly lower score
 
-    if forced:                                    # manual run for one chosen symbol
+    if forced:                                        # manual run for one chosen symbol
         sym = forced if forced.endswith("USDT") else forced + "USDT"
-        tk = next(x for x in requests.get(f"{FAPI}/api/v3/ticker/24hr", timeout=15).json() if x["symbol"] == sym)
+        btc_dir = trend_dir(get_klines("BTCUSDT", "4h", 250)[:-1])
+        tk = next(x for x in SESSION.get(f"{FAPI}/api/v3/ticker/24hr", timeout=15).json() if x["symbol"] == sym)
         best = deep_research(tk, btc_dir, get_klines(sym, "1h", 250)[:-1], relax=True)
         if "reject" in best:
             logging.info("Forced symbol %s: %s", sym, best["reject"]); return
-        logging.info("Forced symbol %s, score %s/100", sym, best["score"])
     else:
-        # stage 1: cheap screen of the busiest coins, keep the most active trends
-        pool = []
-        for t in get_candidates():
-            if t["symbol"] in recent or t["symbol"] in active: continue
-            try:
-                k1 = get_klines(t["symbol"], "1h", 250)[:-1]
-                _, h, l, c, v = cols(k1)
-                avg = sum(v[-21:-1]) / 20
-                pool.append((adx(h, l, c)[0] + 5 * min(v[-1] / avg if avg else 1, 3), t, k1))
-            except Exception as e:
-                logging.warning("skip %s: %s", t["symbol"], e)
-        pool.sort(key=lambda x: -x[0])
-        # stage 2: deep research (4H, daily, funding, open interest) on the best few
-        results = []
-        for _, t, k1 in pool[:DEEP_N]:
-            try:
-                r = deep_research(t, btc_dir, k1)
-                results.append(r)
-                logging.info("%s -> %s", t["symbol"], r.get("reject") or f"{r['side']} {r['score']}/100 ({r['grade']})")
-            except Exception as e:
-                logging.warning("research failed %s: %s", t["symbol"], e)
-        good = [r for r in results if "reject" not in r and r["score"] >= MIN_SCORE
-                and sides.count(r["side"]) < MAX_SAME_SIDE]
+        btc_dir, n_scanned, results = scan(recent + list(active))
+        logging.info("Bitcoin 4H trend: %s | scanned %s coins, researched %s", MOODS[btc_dir], n_scanned, len(results))
+        for r in sorted(results, key=lambda r: -r.get("score", 0)):
+            logging.info("  %-10s %s", r["sym"], r.get("reject") or f"{r['side']} {r['score']}/100 ({r['grade']})")
+        good = [r for r in results if "reject" not in r and r["score"] >= need and sides.count(r["side"]) < MAX_SAME_SIDE]
         if not good:
-            logging.info("No setup good enough this round (need %s+/100), skipping post.", MIN_SCORE); return
+            logging.info("No setup good enough this round (need %s+/100), nothing posted.", need); return
         best = max(good, key=lambda r: (r["score"], r["vol"]))
     lv = best["lv"]
+    ctx = dict(t4=best["t4"], t1d=best["t1d"], btc=best["btc_dir"], rsi=best["rsi"], vol=best["vol"])
     sig = dict(sym=best["sym"], side=best["side"], zone=list(lv["zone"]), tps=lv["tps"],
-               sl=lv["sl"], ts=time.time(), hits=[], score=best["score"], grade=best["grade"])
-    if post_to_square(build_post(best, lv), safe_chart(sig, "chart_signal.png")):
+               sl=lv["sl"], ts=now, hits=[], score=best["score"], grade=best["grade"], **ctx)
+    if post_to_square(build_post(best, lv), safe_chart(sig, "chart_signal.png", best["k1"])):
         recent.append(best["sym"]); del recent[:-8]
         json.dump(recent, open(STATE_FILE, "w"))
-        trades.append(dict(sym=best["sym"], side=best["side"], zone=list(lv["zone"]),
-                           tps=lv["tps"], sl=lv["sl"], ts=time.time(), entered=False,
-                           entry_ts=None, hits=[], closed=False, outcome=None, dry=DRY_RUN,
-                           score=best["score"], grade=best["grade"]))
+        trades.append(dict(sig, zone=list(lv["zone"]), entered=False, entry_ts=None, closed=False,
+                           outcome=None, dry=DRY_RUN))
         save_trades(trades)
+        logging.info("Signal posted: %s %s %s/100", best["sym"], best["side"], best["score"])
+    else:
+        raise RuntimeError("POST FAILED on both Binance Square and Telegram, see the errors above")
+
+
+# ---------- connection check ----------
+def diagnose():
+    """python square_signal_bot.py --diagnose [--send-test] [--square-too]  -> shows exactly what is broken."""
+    mark = lambda b: "OK     " if b else "MISSING"
+    print("\n== Settings ==")
+    print(f"{mark(API_KEY)} SQUARE_API_KEY | {mark(TG_TOKEN)} TELEGRAM_BOT_TOKEN | {mark(TG_CHAT)} TELEGRAM_CHAT_ID")
+    print(f"DRY_RUN = {DRY_RUN}  <- must be false (or unset in the yml) for real posts")
+    print("\n== Binance data ==")
+    try: get_klines("BTCUSDT", "1h", 5); print("OK      spot candles")
+    except Exception as e: print("FAILED ", e)
+    try: print("OK     " if SESSION.get(f"{FAPI_FUT}/fapi/v1/ping", timeout=10).ok else "BLOCKED", "futures API (funding / open interest; optional)")
+    except Exception as e: print("BLOCKED futures API (optional):", type(e).__name__)
+    if TG_TOKEN and TG_CHAT:
+        print("\n== Telegram ==")
+        base = f"https://api.telegram.org/bot{TG_TOKEN}"
+        try:
+            me = requests.get(base + "/getMe", timeout=15).json()
+            print("OK      bot:" if me.get("ok") else "FAILED  token:", me.get("result", {}).get("username") or me.get("description"))
+            ch = requests.get(base + "/getChat", params={"chat_id": TG_CHAT}, timeout=15).json()
+            print("OK      chat found:" if ch.get("ok") else "FAILED  chat (wrong ID, or bot not added):",
+                  ch.get("result", {}).get("title") or ch.get("description"))
+            if me.get("ok") and ch.get("ok"):
+                m = requests.get(base + "/getChatMember", params={"chat_id": TG_CHAT, "user_id": me["result"]["id"]}, timeout=15).json()
+                st = m.get("result", {}).get("status", "?")
+                print(("OK      " if st in ("administrator", "creator") else "WARNING ") + f"bot status in chat: {st} (channels need 'administrator' with post rights)")
+        except Exception as e: print("FAILED ", type(e).__name__)
+    if "--send-test" in sys.argv:
+        msg = f"✅ {BRAND}: connection test, please ignore."
+        print("\nTelegram test message:", "sent" if post_to_telegram(msg) else "FAILED (see error above)")
+        if "--square-too" in sys.argv and API_KEY:
+            try: print("Square test post:", sq_api("/content/add", {"contentType": 1, "bodyTextOnly": msg}, SQ_V1))
+            except Exception as e: print("Square test post FAILED:", e)
+    print("\n== Dry scan: what would the bot do right now? ==")
+    try: btc_dir, n, results = scan(set())
+    except Exception as e:
+        print("Scan FAILED:", e); return
+    print(f"Bitcoin 4H trend: {MOODS[btc_dir]} | scanned {n} coins | researched {len(results)} (need {MIN_SCORE}+)")
+    for r in sorted(results, key=lambda r: -r.get("score", 0)):
+        print(f"  {r['sym']:<12}", r.get("reject") or f"{r['side']} {r['score']}/100 ({r['grade']})")
+    if not any("reject" not in r and r["score"] >= MIN_SCORE for r in results):
+        print("-> Nothing reaches the minimum score right now. That is normal in choppy markets; lower MIN_SCORE to post more often.")
 
 
 # ---------- back-test ----------
@@ -892,66 +931,9 @@ def backtest(symbols, days):
     print("Past results do not guarantee future results. Use this to compare settings, not to predict profit.")
 
 
-def run_diagnostics(send_test=False):
-    """Check public Binance market endpoints and Telegram credentials without placing trades."""
-    ok = True
-    logging.info("=== Binance Square Signal Bot diagnostics ===")
-
-    try:
-        _get_json(f"{FAPI}/api/v3/ping", timeout=10)
-        ticker = _get_json(f"{FAPI}/api/v3/ticker/price", params={"symbol": "BTCUSDT"}, timeout=10)
-        if not isinstance(ticker, dict) or "price" not in ticker:
-            raise RuntimeError("unexpected BTCUSDT ticker response")
-        logging.info("Spot API: OK (BTCUSDT %s)", ticker["price"])
-    except Exception as exc:
-        ok = False
-        logging.error("Spot API: FAILED (%s)", exc)
-
-    try:
-        universe = futures_universe()
-        if universe:
-            logging.info("USDT Futures API: OK (%s active perpetual pairs)", len(universe))
-        else:
-            ok = False
-            logging.error("USDT Futures API: FAILED (no usable exchangeInfo response)")
-    except Exception as exc:
-        ok = False
-        logging.error("USDT Futures API: FAILED (%s)", exc)
-
-    if TG_TOKEN and TG_CHAT:
-        try:
-            me = requests.get(f"https://api.telegram.org/bot{TG_TOKEN}/getMe", timeout=12)
-            me.raise_for_status()
-            payload = me.json()
-            if not payload.get("ok"):
-                raise RuntimeError(payload.get("description", "Telegram getMe failed"))
-            logging.info("Telegram API: OK (bot @%s)", payload.get("result", {}).get("username", "unknown"))
-            if send_test:
-                sent = requests.post(
-                    f"https://api.telegram.org/bot{TG_TOKEN}/sendMessage",
-                    data={"chat_id": TG_CHAT, "text": "✅ Binance Square Signal Bot connection test successful."},
-                    timeout=20
-                )
-                sent.raise_for_status()
-                result = sent.json()
-                if not result.get("ok"):
-                    raise RuntimeError(result.get("description", "Telegram test message failed"))
-                logging.info("Telegram test message: SENT")
-        except Exception as exc:
-            ok = False
-            logging.error("Telegram: FAILED (%s)", exc)
-    else:
-        logging.warning("Telegram: SKIPPED (TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID secret is missing)")
-        if send_test:
-            ok = False
-
-    logging.info("Diagnostics result: %s", "ALL CHECKS PASSED" if ok else "ONE OR MORE CHECKS FAILED")
-    return ok
-
-
 if __name__ == "__main__":
     if "--diagnose" in sys.argv:
-        raise SystemExit(0 if run_diagnostics(send_test="--send-test" in sys.argv) else 1)
+        diagnose(); raise SystemExit
     if "--backtest" in sys.argv:
         a = sys.argv
         syms = a[a.index("--backtest") + 1].upper().split(",")
@@ -959,7 +941,9 @@ if __name__ == "__main__":
         backtest([s if s.endswith("USDT") else s + "USDT" for s in syms], days)
         raise SystemExit
     if os.getenv("RUN_ONCE", "false").lower() == "true":   # GitHub Actions mode
-        run_once()
+        try: run_once()
+        except Exception as e:
+            logging.error("%s", e); raise SystemExit(1)       # red run in GitHub Actions = you notice
         raise SystemExit
     while True:
         try:
