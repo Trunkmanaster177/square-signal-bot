@@ -30,6 +30,34 @@
   "dry": false
  },
  {
+  "sym": "NEARUSDT",
+  "side": "SHORT",
+  "zone": [
+   2.486,
+   2.501426391815639
+  ],
+  "tps": [
+   2.4165812368296247,
+   2.33944927775143,
+   2.2623173186732353
+  ],
+  "sl": 2.570845154986014,
+  "ts": 1797127591.7559414,
+  "hits": [],
+  "score": 77,
+  "grade": "B",
+  "t4": -1,
+  "t1d": 0,
+  "btc": -1,
+  "rsi": 38.94123878494427,
+  "vol": 1.5469394778371395,
+  "entered": false,
+  "entry_ts": null,
+  "closed": false,
+  "outcome": null,
+  "dry": false
+ },
+ {
   "sym": "UUSDT",
   "side": "LONG",
   "zone": [
