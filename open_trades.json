@@ -31,6 +31,34 @@
   "dry": false
  },
  {
+  "sym": "AAVEUSDT",
+  "side": "SHORT",
+  "zone": [
+   85.58,
+   86.12391601437915
+  ],
+  "tps": [
+   83.13237793529383,
+   80.4127978633981,
+   77.69321779150235
+  ],
+  "sl": 88.57153807908533,
+  "ts": 1797303211.5591953,
+  "hits": [],
+  "score": 78,
+  "grade": "A",
+  "t4": -1,
+  "t1d": -1,
+  "btc": -1,
+  "rsi": 30.004590451005882,
+  "vol": 2.563043287461095,
+  "entered": false,
+  "entry_ts": null,
+  "closed": false,
+  "outcome": null,
+  "dry": false
+ },
+ {
   "sym": "UUSDT",
   "side": "LONG",
   "zone": [
