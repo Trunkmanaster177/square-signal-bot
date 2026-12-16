@@ -52,8 +52,8 @@
   "btc": -1,
   "rsi": 32.11550724198071,
   "vol": 2.359964119424327,
-  "entered": false,
-  "entry_ts": null,
+  "entered": true,
+  "entry_ts": 1797447000.0,
   "closed": false,
   "outcome": null,
   "dry": false
