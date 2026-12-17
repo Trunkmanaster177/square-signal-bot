@@ -30,8 +30,8 @@
    "market": 15,
    "room": 10
   },
-  "entered": false,
-  "entry_ts": null,
+  "entered": true,
+  "entry_ts": 1797541200.0,
   "closed": false,
   "outcome": null,
   "dry": false
