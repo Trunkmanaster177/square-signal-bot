@@ -1,1 +1,39 @@
-[]
+[
+ {
+  "ticker": "META",
+  "side": "LONG",
+  "zone": [
+   699.82,
+   695.3065933543177
+  ],
+  "tps": [
+   708.9446373417272,
+   720.3259780062955,
+   731.7073186708639
+  ],
+  "sl": 686.1819560125905,
+  "ts": 1797531754.5103593,
+  "hits": [],
+  "score": 77,
+  "setup": "Breakout",
+  "cats": {
+   "trend": 30,
+   "mom": 17,
+   "setup": 20,
+   "market": 0,
+   "room": 10
+  },
+  "cmax": {
+   "trend": 30,
+   "mom": 25,
+   "setup": 20,
+   "market": 15,
+   "room": 10
+  },
+  "entered": false,
+  "entry_ts": null,
+  "closed": false,
+  "outcome": null,
+  "dry": false
+ }
+]
