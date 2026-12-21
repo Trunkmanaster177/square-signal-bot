@@ -14,7 +14,9 @@
   "sl": 686.1819560125905,
   "ts": 1797531754.5103593,
   "hits": [
-   1797532200.0
+   1797532200.0,
+   1797816600.0,
+   1797854400.0
   ],
   "score": 77,
   "setup": "Breakout",
@@ -34,8 +36,8 @@
   },
   "entered": true,
   "entry_ts": 1797541200.0,
-  "closed": false,
-  "outcome": null,
+  "closed": true,
+  "outcome": "TP",
   "dry": false
  }
 ]
