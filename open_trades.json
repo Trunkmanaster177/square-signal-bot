@@ -30,6 +30,34 @@
   "dry": false
  },
  {
+  "sym": "BNBUSDT",
+  "side": "SHORT",
+  "zone": [
+   439.7,
+   441.2485237303307
+  ],
+  "tps": [
+   437.31940949213225,
+   434.16455711909913,
+   431.00970474606606
+  ],
+  "sl": 443.6291142381984,
+  "ts": 1797891691.5182047,
+  "hits": [],
+  "score": 63,
+  "grade": "C",
+  "t4": -1,
+  "t1d": -1,
+  "btc": -1,
+  "rsi": 41.708364545963036,
+  "vol": 0.6829785245951446,
+  "entered": false,
+  "entry_ts": null,
+  "closed": false,
+  "outcome": null,
+  "dry": false
+ },
+ {
   "sym": "UUSDT",
   "side": "LONG",
   "zone": [
