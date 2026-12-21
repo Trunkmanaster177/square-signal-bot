@@ -1,5 +1,33 @@
 [
  {
+  "sym": "LTCUSDT",
+  "side": "SHORT",
+  "zone": [
+   41.68,
+   41.918762616578
+  ],
+  "tps": [
+   41.321856075133,
+   40.84433084197699,
+   40.36680560882099
+  ],
+  "sl": 42.276906541445,
+  "ts": 1797850756.7503755,
+  "hits": [],
+  "score": 64,
+  "grade": "C",
+  "t4": 0,
+  "t1d": -1,
+  "btc": -1,
+  "rsi": 29.062484853224518,
+  "vol": 1.262761112197142,
+  "entered": false,
+  "entry_ts": null,
+  "closed": false,
+  "outcome": null,
+  "dry": false
+ },
+ {
   "sym": "UUSDT",
   "side": "LONG",
   "zone": [
