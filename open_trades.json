@@ -13,7 +13,9 @@
   ],
   "sl": 45525.71848600035,
   "ts": 1797908019.5487263,
-  "hits": [],
+  "hits": [
+   1797917700.0
+  ],
   "score": 66,
   "grade": "C",
   "t4": -1,
@@ -21,8 +23,8 @@
   "btc": -1,
   "rsi": 42.840784525449976,
   "vol": 0.9209326199368842,
-  "entered": false,
-  "entry_ts": null,
+  "entered": true,
+  "entry_ts": 1797917100.0,
   "closed": false,
   "outcome": null,
   "dry": false
