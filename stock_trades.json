@@ -1,5 +1,42 @@
 [
  {
+  "ticker": "TSLA",
+  "side": "LONG",
+  "zone": [
+   389.42,
+   387.0514477909882
+  ],
+  "tps": [
+   396.5594343372964,
+   411.9212459856123,
+   423.7640070306714
+  ],
+  "sl": 376.392962850435,
+  "ts": 1797969220.7741387,
+  "hits": [],
+  "score": 80,
+  "setup": "Trend pullback",
+  "cats": {
+   "trend": 30,
+   "mom": 17,
+   "setup": 20,
+   "market": 11,
+   "room": 2
+  },
+  "cmax": {
+   "trend": 30,
+   "mom": 25,
+   "setup": 20,
+   "market": 15,
+   "room": 10
+  },
+  "entered": false,
+  "entry_ts": null,
+  "closed": false,
+  "outcome": null,
+  "dry": false
+ },
+ {
   "ticker": "META",
   "side": "LONG",
   "zone": [
