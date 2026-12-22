@@ -1,33 +1,5 @@
 [
  {
-  "sym": "BCHUSDT",
-  "side": "SHORT",
-  "zone": [
-   176.0,
-   177.15885935307844
-  ],
-  "tps": [
-   173.34765780592355,
-   164.9908361457548,
-   159.19653938036257
-  ],
-  "sl": 182.37372644193147,
-  "ts": 1797929837.1779368,
-  "hits": [],
-  "score": 74,
-  "grade": "B",
-  "t4": -1,
-  "t1d": -1,
-  "btc": -1,
-  "rsi": 43.50198892188889,
-  "vol": 1.7354650422367819,
-  "entered": true,
-  "entry_ts": 1797933600.0,
-  "closed": false,
-  "outcome": null,
-  "dry": false
- },
- {
   "sym": "ONDOUSDT",
   "side": "SHORT",
   "zone": [
@@ -49,8 +21,8 @@
   "btc": -1,
   "rsi": 44.50382980848194,
   "vol": 0.4116249809833918,
-  "entered": false,
-  "entry_ts": null,
+  "entered": true,
+  "entry_ts": 1797972300.0,
   "closed": false,
   "outcome": null,
   "dry": false
