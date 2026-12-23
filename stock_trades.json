@@ -30,6 +30,43 @@
    "market": 15,
    "room": 10
   },
+  "entered": true,
+  "entry_ts": 1798007400.0,
+  "closed": false,
+  "outcome": null,
+  "dry": false
+ },
+ {
+  "ticker": "SPCX",
+  "side": "LONG",
+  "zone": [
+   158.34,
+   157.02145818155066
+  ],
+  "tps": [
+   164.27343818302214,
+   170.86614727526893,
+   177.45885636751572
+  ],
+  "sl": 151.08801999852855,
+  "ts": 1798054437.6060758,
+  "hits": [],
+  "score": 80,
+  "setup": "Breakout",
+  "cats": {
+   "trend": 22,
+   "mom": 17,
+   "setup": 20,
+   "market": 11,
+   "room": 10
+  },
+  "cmax": {
+   "trend": 30,
+   "mom": 25,
+   "setup": 20,
+   "market": 15,
+   "room": 10
+  },
   "entered": false,
   "entry_ts": null,
   "closed": false,
