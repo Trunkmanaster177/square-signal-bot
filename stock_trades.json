@@ -13,7 +13,9 @@
   ],
   "sl": 376.392962850435,
   "ts": 1797969220.7741387,
-  "hits": [],
+  "hits": [
+   1798101900.0
+  ],
   "score": 80,
   "setup": "Trend pullback",
   "cats": {
@@ -67,8 +69,8 @@
    "market": 15,
    "room": 10
   },
-  "entered": false,
-  "entry_ts": null,
+  "entered": true,
+  "entry_ts": 1798103700.0,
   "closed": false,
   "outcome": null,
   "dry": false
