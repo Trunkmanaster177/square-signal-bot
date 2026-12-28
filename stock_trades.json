@@ -34,8 +34,8 @@
   },
   "entered": true,
   "entry_ts": 1798007400.0,
-  "closed": false,
-  "outcome": null,
+  "closed": true,
+  "outcome": "expired",
   "dry": false
  },
  {
@@ -71,8 +71,8 @@
   },
   "entered": true,
   "entry_ts": 1798103700.0,
-  "closed": false,
-  "outcome": null,
+  "closed": true,
+  "outcome": "expired",
   "dry": false
  },
  {
