@@ -28,6 +28,34 @@
   "dry": false
  },
  {
+  "sym": "AVAXUSDT",
+  "side": "SHORT",
+  "zone": [
+   5.31,
+   5.339471676275733
+  ],
+  "tps": [
+   5.177377456759201,
+   5.030019075380536,
+   4.882660694001871
+  ],
+  "sl": 5.472094219516531,
+  "ts": 1798881117.8724656,
+  "hits": [],
+  "score": 80,
+  "grade": "A",
+  "t4": -1,
+  "t1d": -1,
+  "btc": -1,
+  "rsi": 27.029663633090493,
+  "vol": 1.67297714869676,
+  "entered": false,
+  "entry_ts": null,
+  "closed": false,
+  "outcome": null,
+  "dry": false
+ },
+ {
   "sym": "UUSDT",
   "side": "LONG",
   "zone": [
